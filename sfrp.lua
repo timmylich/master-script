@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.0.0"
+local VERSION = "1.1.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
