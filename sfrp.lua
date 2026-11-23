@@ -21,6 +21,7 @@ local VERSION = "1.0.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
+local INFO_DELAY = 30.0         -- с после входа: сообщение о скрипте и /sfrp
 
 script_version(VERSION)
 script_description("Server-driven client features: typing icon, shot tracers, per-vehicle handling, window tint")
@@ -92,6 +93,7 @@ local PACKET_BULLET_SYNC = 206
 local RPC_SERVER_QUIT = 138
 local RPC_WORLD_PLAYER_REMOVE = 163
 local RPC_WORLD_VEHICLE_REMOVE = 165
+local RPC_INIT_GAME = 139       -- приходит при каждом входе на сервер, в т.ч. после GMX
 
 local serverFeatures = 0        -- что подтвердил сервер; 0 - сервер без поддержки
 
@@ -117,6 +119,97 @@ local function sendHello()
 		raknetBitStreamWriteInt8(bs, PLATFORM_PC)
 		raknetBitStreamWriteInt32(bs, versionCode(VERSION))
 	end)
+end
+
+-- Сообщения в чат: "[SFRP]" и выделенное - голубым, остальное - светлым
+local CHAT_ACCENT = 0x68A8BA
+
+local function hl(s)
+	return "{68A8BA}" .. s .. "{EBEBEB}"
+end
+
+local function chat(text)
+	sampAddChatMessage("[SFRP]{EBEBEB} " .. text, CHAT_ACCENT)
+end
+
+------------------------------------------------------------------------------------------
+-- Настройки игрока: moonloader/config/sfrp.ini, строки key=value. Меняются в /sfrp
+------------------------------------------------------------------------------------------
+
+local CONFIG_PATH = getWorkingDirectory() .. "\\config\\sfrp.ini"
+local CONFIG_SAVE_DELAY = 1.0   -- с: ползунок меняет значение каждый кадр - файл пишем после паузы
+
+-- [ключ] = { по умолчанию, мин, макс, дробное }
+local CONFIG = {
+	mode = { 0, 0, 2 },                     -- снег: 0 - выключен, 1 - вместо дождя, 2 - всегда
+	season = { 0, 0, 1e9 },                 -- сезон последнего автопереключения снега
+	density = { 100, 25, 500 },             -- интенсивность снега, %
+	sync_tint = { 1, 0, 1 },
+	sync_handling = { 1, 0, 1 },
+	snow_size = { 100, 25, 400 },           -- размер снежинок, %
+	show_typing = { 1, 0, 1 },              -- значок у тех, кто печатает
+	send_typing = { 1, 0, 1 },              -- сообщать серверу, что я печатаю
+	tracers = { 0, 0, 1 },                  -- трассера выстрелов (/tracers)
+	join_info = { 1, 0, 1 },                -- сообщение о скрипте после входа
+	check_updates = { 1, 0, 1 },
+	tracer_life = { 30, 1, 600 },           -- с
+	tracer_max = { 300, 10, 2000 },
+	tracer_width = { 1.5, 1, 5, true },
+	tracer_names = { 1, 0, 1 },
+	tracer_c0 = { 0xFFFFFF, 0, 0xFFFFFF },  -- промах
+	tracer_c1 = { 0xFF3030, 0, 0xFFFFFF },  -- игрок
+	tracer_c2 = { 0x3080FF, 0, 0xFFFFFF },  -- транспорт
+	tracer_c3 = { 0xFFD030, 0, 0xFFFFFF },  -- объект
+}
+
+local cfg = {}
+for key, c in pairs(CONFIG) do
+	cfg[key] = c[1]
+end
+local cfgDirtyAt                -- время последнего несохранённого изменения
+
+local function setConfig(key, value)
+	local c = CONFIG[key]
+	if not c[4] then
+		value = math.floor(value + 0.5)
+	end
+	cfg[key] = math.min(math.max(value, c[2]), c[3])
+	cfgDirtyAt = localClock()
+end
+
+local function saveConfig()
+	cfgDirtyAt = nil
+	createDirectory(getWorkingDirectory() .. "\\config")
+	local f = io.open(CONFIG_PATH, "w")
+	if not f then
+		print("config: can't write " .. CONFIG_PATH)
+		return
+	end
+	local keys = {}
+	for key in pairs(CONFIG) do
+		keys[#keys + 1] = key
+	end
+	table.sort(keys)
+	f:write("[sfrp]\n")
+	for _, key in ipairs(keys) do
+		f:write(key, "=", tostring(cfg[key]), "\n")
+	end
+	f:close()
+end
+
+local function loadConfig()
+	local f = io.open(CONFIG_PATH, "r")
+	if not f then
+		return
+	end
+	for key, value in f:read("*a"):gmatch("([%w_]+)%s*=%s*([^\r\n]+)") do
+		local n = tonumber(value)
+		if CONFIG[key] and n and n == n then
+			setConfig(key, n)
+		end
+	end
+	f:close()
+	cfgDirtyAt = nil
 end
 
 ------------------------------------------------------------------------------------------
@@ -148,7 +241,7 @@ local function drawKeyboard(right, cy)
 end
 
 local function updateTyping()
-	local state = has(F_TYPING) and sampIsChatInputActive()
+	local state = has(F_TYPING) and cfg.send_typing == 1 and sampIsChatInputActive()
 	if state ~= sentTyping then
 		sentTyping = state
 		send(ID_TYPING, function(bs)
@@ -158,7 +251,7 @@ local function updateTyping()
 end
 
 local function drawTyping()
-	if next(typing) == nil then
+	if cfg.show_typing == 0 or next(typing) == nil then
 		return
 	end
 
@@ -188,10 +281,8 @@ end
 -- Команда до сервера не доходит; сервер на /tracers показывает окно "установите скрипт".
 ------------------------------------------------------------------------------------------
 
-local TRACER_LIFETIME = 30.0
-local TRACER_MAX = 300
 -- bullet sync hitType: 0 - мимо, 1 - игрок, 2 - транспорт, 3 - объект, 4 - объект игрока
-local TRACER_COLORS = { [0] = 0xFFFFFFFF, [1] = 0xFFFF3030, [2] = 0xFF3080FF, [3] = 0xFFFFD030, [4] = 0xFFFFD030 }
+local TRACER_COLOR_KEYS = { [0] = "tracer_c0", [1] = "tracer_c1", [2] = "tracer_c2", [3] = "tracer_c3", [4] = "tracer_c3" }
 local TRACER_TEXT = 0xFFFFFFFF
 
 local tracersEnabled = false
@@ -206,7 +297,7 @@ local function playerLabel(id)
 end
 
 -- bullet sync: u8 hitType, u16 hitId, float origin[3], float target[3], float center[3], u8 weapon.
--- Подписи считаются сразу: игрок может выйти, машина - уехать из стрима
+-- Пакеты приходят чужие: мусор молча отбрасываем, ошибка - только в лог по вызову
 local function readBullet(bs, shooterId)
 	local hitType = raknetBitStreamReadInt8(bs)
 	local hitId = raknetBitStreamReadInt16(bs)
@@ -219,18 +310,18 @@ local function readBullet(bs, shooterId)
 		end
 	end
 
-	if #tracers >= TRACER_MAX then
+	while #tracers >= cfg.tracer_max do
 		table.remove(tracers, 1)
 	end
-	v.color = TRACER_COLORS[hitType] or TRACER_COLORS[0]
-	v.expire = localClock() + TRACER_LIFETIME
+	v.hit = TRACER_COLOR_KEYS[hitType] and hitType or 0
+	v.at = localClock()
 	v.from = playerLabel(shooterId)
 	if hitType == 1 then
 		v.to = playerLabel(hitId)
 	elseif hitType == 2 then
 		local ok, car = sampGetCarHandleBySampVehicleId(hitId)
 		v.to = ok and doesVehicleExist(car) and string.format("%s [%d]", getNameOfVehicleModel(getCarModel(car)), hitId)
-			or string.format("транспорт [%d]", hitId)
+			or string.format("Транспорт [%d]", hitId)
 	end
 	tracers[#tracers + 1] = v
 end
@@ -240,21 +331,56 @@ local function localPlayerId()
 	return ok and id or nil
 end
 
--- Ближе этой глубины перед камерой точки не проецируются (у игры отсечение ~1.1 м)
+-- Своя пуля вылетает почти из камеры (в виде от третьего ~1.1 м)
 local TRACER_NEAR = 1.5
+
+-- Отрезок (x1, y1)-(x2, y2), обрезанный по экрану w x h (Лианг-Барски); nil - весь снаружи
+local function clipEdge(p, q, t0, t1)
+	if p == 0 then
+		if q < 0 then
+			return nil
+		end
+	elseif p < 0 then
+		t0 = math.max(t0, q / p)
+	else
+		t1 = math.min(t1, q / p)
+	end
+	return t0, t1
+end
+
+local function clipToScreen(x1, y1, x2, y2, w, h)
+	local dx, dy = x2 - x1, y2 - y1
+	local t0, t1 = clipEdge(-dx, x1, 0, 1)
+	if t0 then t0, t1 = clipEdge(dx, w - x1, t0, t1) end
+	if t0 then t0, t1 = clipEdge(-dy, y1, t0, t1) end
+	if t0 then t0, t1 = clipEdge(dy, h - y1, t0, t1) end
+	if not t0 or t0 > t1 then
+		return nil
+	end
+	return x1 + dx * t0, y1 + dy * t0, x1 + dx * t1, y1 + dy * t1
+end
+do
+	local a, b, c, d = clipToScreen(-50, 50, 150, 50, 100, 100)
+	assert(a == 0 and b == 50 and c == 100 and d == 50 and clipToScreen(-50, -10, 150, -10, 100, 100) == nil)
+end
 
 local function drawTracers()
 	local now = localClock()
-
-	while tracers[1] and tracers[1].expire < now do
+	local life = cfg.tracer_life
+	while tracers[1] and tracers[1].at + life < now do
 		table.remove(tracers, 1)
 	end
 	if not tracers[1] then
 		return
 	end
 
-	-- Глубина точки = проекция на направление взгляда. Отрезок обрезается по плоскости
-	-- перед камерой: видно и выстрел, начало или конец которого за кадром / за спиной
+	--[[
+		Экранные точки считаем сами. convert3DCoordsToScreen для точки далеко сбоку от взгляда
+		даёт координаты в десятки тысяч пикселей (или вовсе не считает за дальностью прорисовки),
+		и линия с таким концом не рисовалась: трассер пропадал при повороте камеры. Здесь
+		отрезок режется плоскостью перед камерой и краями экрана, рисуется видимая часть.
+		Масштаб и центр проекции берём у игры по трём точкам в 10 м перед камерой.
+	]]
 	local cx, cy, cz = getActiveCameraCoordinates()
 	local px, py, pz = getActiveCameraPointAt()
 	local fx, fy, fz = px - cx, py - cy, pz - cz
@@ -263,7 +389,33 @@ local function drawTracers()
 		return
 	end
 	fx, fy, fz = fx / len, fy / len, fz / len
+	local flat = math.sqrt(fx * fx + fy * fy)
+	if flat < 0.001 then
+		return                  -- взгляд строго вверх/вниз: "вправо" не определено
+	end
+	local rx, ry = fy / flat, -fx / flat                            -- вправо (без крена)
+	local ux, uy, uz = ry * fz, -rx * fz, rx * fy - ry * fx         -- вверх = вправо x вперёд
 
+	local mx, my, mz = cx + fx * 10, cy + fy * 10, cz + fz * 10
+	local ox, oy = convert3DCoordsToScreen(mx, my, mz)
+	local sxRight = convert3DCoordsToScreen(mx + rx, my + ry, mz)
+	local _, syUp = convert3DCoordsToScreen(mx + ux, my + uy, mz + uz)
+	local kx, ky = (sxRight - ox) * 10, (syUp - oy) * 10
+	if kx == 0 or ky == 0 then
+		return
+	end
+
+	local w, h = getScreenResolution()
+	local function project(x, y, z, depth)
+		local dx, dy, dz = x - cx, y - cy, z - cz
+		return ox + kx * (dx * rx + dy * ry) / depth, oy + ky * (dx * ux + dy * uy + dz * uz) / depth
+	end
+	local function onScreen(x, y)
+		return x >= 0 and x <= w and y >= 0 and y <= h
+	end
+
+	local width = cfg.tracer_width
+	local names = cfg.tracer_names == 1
 	for _, v in ipairs(tracers) do
 		local d1 = (v[1] - cx) * fx + (v[2] - cy) * fy + (v[3] - cz) * fz
 		local d2 = (v[4] - cx) * fx + (v[5] - cy) * fy + (v[6] - cz) * fz
@@ -276,16 +428,21 @@ local function drawTracers()
 				local t = (TRACER_NEAR - d2) / (d1 - d2)
 				bx, by, bz = bx + (ax - bx) * t, by + (ay - by) * t, bz + (az - bz) * t
 			end
-			local x1, y1 = convert3DCoordsToScreen(ax, ay, az)
-			local x2, y2 = convert3DCoordsToScreen(bx, by, bz)
-			renderDrawLine(x1, y1, x2, y2, 1.5, v.color)
-			if d1 >= TRACER_NEAR and v.from then
+			local x1, y1 = project(ax, ay, az, math.max(d1, TRACER_NEAR))
+			local x2, y2 = project(bx, by, bz, math.max(d2, TRACER_NEAR))
+			local color = 0xFF000000 + cfg[TRACER_COLOR_KEYS[v.hit]]
+
+			local l1, t1, l2, t2 = clipToScreen(x1, y1, x2, y2, w, h)
+			if l1 then
+				renderDrawLine(l1, t1, l2, t2, width, color)
+			end
+			if names and d1 >= TRACER_NEAR and v.from and onScreen(x1, y1) then
 				renderFontDrawText(tracerFont, v.from, x1 + 4, y1 - 14, TRACER_TEXT)
 			end
-			if d2 >= TRACER_NEAR then
-				renderDrawBox(x2 - 2, y2 - 2, 4, 4, v.color)
-				if v.to then
-					renderFontDrawText(tracerFont, "> " .. v.to, x2 + 4, y2 + 2, v.color)
+			if d2 >= TRACER_NEAR and onScreen(x2, y2) then
+				renderDrawBox(x2 - 2, y2 - 2, 4, 4, color)
+				if names and v.to then
+					renderFontDrawText(tracerFont, "> " .. v.to, x2 + 4, y2 + 2, color)
 				end
 			end
 		end
@@ -615,234 +772,239 @@ end
 -- детали со своими материалами). Проверено по всем моделям gta3.img.
 ------------------------------------------------------------------------------------------
 
-local ATOMIC_WINDOW_OPEN = 0x1000       -- флаг атомика из CVehicle::SetWindowOpenFlag
-local TINT_REAPPLY = 0.25               -- с: машина могла пересоздаться, окно - опуститься
-local LIGHT_MARGIN = 0.03               -- м: рамка треугольника фары
+-- Вне блока - только то, что нужно остальному скрипту (у Lua не больше 200 локальных на файл)
+local tint, tinted, resetTint, updateTint, clearTint
 
--- GTA SA 1.0 US: камера (вид от первого лица)
-local CAMERA_ACTIVE_CAM = 0xB6F081
-local CAMERA_CAMS = 0xB6F19C
-local CAM_SIZE = 0x238
-local CAM_MODE = 0x0C
-local MODE_1STPERSON = 16
-local FIRST_PERSON_CAM_DIST = 1.6
+do
+	local ATOMIC_WINDOW_OPEN = 0x1000       -- флаг атомика из CVehicle::SetWindowOpenFlag
+	local TINT_REAPPLY = 0.25               -- с: машина могла пересоздаться, окно - опуститься
+	local LIGHT_MARGIN = 0.03               -- м: рамка треугольника фары
 
-local tint = {}                 -- [sampVehicleId] = 1..4
-local tinted = {}               -- [carHandle] = { level, at }
-local overLightsCache = {}      -- [ключ геометрии] = { [RpMaterial*] = true }
+	-- GTA SA 1.0 US: камера (вид от первого лица)
+	local CAMERA_ACTIVE_CAM = 0xB6F081
+	local CAMERA_CAMS = 0xB6F19C
+	local CAM_SIZE = 0x238
+	local CAM_MODE = 0x0C
+	local MODE_1STPERSON = 16
+	local FIRST_PERSON_CAM_DIST = 1.6
 
-local function textureName(material) -- RpMaterial*
-	local tex = ffi.cast("uint32_t*", material)[0]             -- RpMaterial::texture
-	if tex == 0 then
-		return ""
-	end
-	return ffi.string(ffi.cast("const char*", tex + 0x10), 32):match("^[^%z]*"):lower() -- RwTexture::name
-end
+	tint = {}                 -- [sampVehicleId] = 1..4
+	tinted = {}               -- [carHandle] = { level, at }
+	local overLightsCache = {}      -- [ключ геометрии] = { [RpMaterial*] = true }
 
---[[
-	Материалы геометрии атомика, у которых хоть один треугольник лежит на треугольнике фары
-	(центр внутри его рамки +- LIGHT_MARGIN). RpGeometry (RW 3.6): +0x10 numTriangles,
-	+0x14 numVertices, +0x20 materials, +0x24 numMaterials, +0x2C triangles, +0x5C morphTarget
-	(+0x14 verts). Геометрия общая у всех машин модели - кэш по ней.
-]]
-local function glassOverLights(atomic)
-	local geo = ffi.cast("uint32_t*", atomic + 0x18)[0]        -- RpAtomic::geometry
-	if geo == 0 then
-		return {}
-	end
-	local g = ffi.cast("uint32_t*", geo)
-	local numTris, numVerts, matsPtr, numMats, trisPtr, morph = g[4], g[5], g[8], g[9], g[11], g[23]
-	local key = string.format("%X:%X:%X:%d", geo, trisPtr, matsPtr, numTris)
-	local result = overLightsCache[key]
-	if result then
-		return result
-	end
-	result = {}
-	overLightsCache[key] = result
-
-	if numTris == 0 or numTris > 65535 or numMats > 64 or trisPtr == 0 or matsPtr == 0 or morph == 0 then
-		return result
-	end
-	local vertsPtr = ffi.cast("uint32_t*", morph + 0x14)[0]
-	if vertsPtr == 0 then
-		return result
-	end
-
-	local mats = ffi.cast("uint32_t*", matsPtr)
-	local isLight = {}
-	for i = 0, numMats - 1 do
-		isLight[i] = mats[i] ~= 0 and textureName(mats[i]):find("light", 1, true) ~= nil
-	end
-
-	local tris = ffi.cast("MS_TRI*", trisPtr)
-	local verts = ffi.cast("MS_V3*", vertsPtr)
-	local function valid(t)
-		return t.mat < numMats and t.v[0] < numVerts and t.v[1] < numVerts and t.v[2] < numVerts
-	end
-
-	local m = LIGHT_MARGIN
-	local boxes = {}
-	for i = 0, numTris - 1 do
-		local t = tris[i]
-		if valid(t) and isLight[t.mat] then
-			local a, b, c = verts[t.v[0]], verts[t.v[1]], verts[t.v[2]]
-			boxes[#boxes + 1] = {
-				math.min(a.x, b.x, c.x) - m, math.max(a.x, b.x, c.x) + m,
-				math.min(a.y, b.y, c.y) - m, math.max(a.y, b.y, c.y) + m,
-				math.min(a.z, b.z, c.z) - m, math.max(a.z, b.z, c.z) + m }
+	local function textureName(material) -- RpMaterial*
+		local tex = ffi.cast("uint32_t*", material)[0]             -- RpMaterial::texture
+		if tex == 0 then
+			return ""
 		end
-	end
-	if #boxes == 0 then
-		return result
+		return ffi.string(ffi.cast("const char*", tex + 0x10), 32):match("^[^%z]*"):lower() -- RwTexture::name
 	end
 
-	for i = 0, numTris - 1 do
-		local t = tris[i]
-		if valid(t) and not isLight[t.mat] and not result[mats[t.mat]] then
-			local a, b, c = verts[t.v[0]], verts[t.v[1]], verts[t.v[2]]
-			local x, y, z = (a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3, (a.z + b.z + c.z) / 3
-			for _, bx in ipairs(boxes) do
-				if x >= bx[1] and x <= bx[2] and y >= bx[3] and y <= bx[4] and z >= bx[5] and z <= bx[6] then
-					result[mats[t.mat]] = true
-					break
+	--[[
+		Материалы геометрии атомика, у которых хоть один треугольник лежит на треугольнике фары
+		(центр внутри его рамки +- LIGHT_MARGIN). RpGeometry (RW 3.6): +0x10 numTriangles,
+		+0x14 numVertices, +0x20 materials, +0x24 numMaterials, +0x2C triangles, +0x5C morphTarget
+		(+0x14 verts). Геометрия общая у всех машин модели - кэш по ней.
+	]]
+	local function glassOverLights(atomic)
+		local geo = ffi.cast("uint32_t*", atomic + 0x18)[0]        -- RpAtomic::geometry
+		if geo == 0 then
+			return {}
+		end
+		local g = ffi.cast("uint32_t*", geo)
+		local numTris, numVerts, matsPtr, numMats, trisPtr, morph = g[4], g[5], g[8], g[9], g[11], g[23]
+		local key = string.format("%X:%X:%X:%d", geo, trisPtr, matsPtr, numTris)
+		local result = overLightsCache[key]
+		if result then
+			return result
+		end
+		result = {}
+		overLightsCache[key] = result
+
+		if numTris == 0 or numTris > 65535 or numMats > 64 or trisPtr == 0 or matsPtr == 0 or morph == 0 then
+			return result
+		end
+		local vertsPtr = ffi.cast("uint32_t*", morph + 0x14)[0]
+		if vertsPtr == 0 then
+			return result
+		end
+
+		local mats = ffi.cast("uint32_t*", matsPtr)
+		local isLight = {}
+		for i = 0, numMats - 1 do
+			isLight[i] = mats[i] ~= 0 and textureName(mats[i]):find("light", 1, true) ~= nil
+		end
+
+		local tris = ffi.cast("MS_TRI*", trisPtr)
+		local verts = ffi.cast("MS_V3*", vertsPtr)
+		local function valid(t)
+			return t.mat < numMats and t.v[0] < numVerts and t.v[1] < numVerts and t.v[2] < numVerts
+		end
+
+		local m = LIGHT_MARGIN
+		local boxes = {}
+		for i = 0, numTris - 1 do
+			local t = tris[i]
+			if valid(t) and isLight[t.mat] then
+				local a, b, c = verts[t.v[0]], verts[t.v[1]], verts[t.v[2]]
+				boxes[#boxes + 1] = {
+					math.min(a.x, b.x, c.x) - m, math.max(a.x, b.x, c.x) + m,
+					math.min(a.y, b.y, c.y) - m, math.max(a.y, b.y, c.y) + m,
+					math.min(a.z, b.z, c.z) - m, math.max(a.z, b.z, c.z) + m }
+			end
+		end
+		if #boxes == 0 then
+			return result
+		end
+
+		for i = 0, numTris - 1 do
+			local t = tris[i]
+			if valid(t) and not isLight[t.mat] and not result[mats[t.mat]] then
+				local a, b, c = verts[t.v[0]], verts[t.v[1]], verts[t.v[2]]
+				local x, y, z = (a.x + b.x + c.x) / 3, (a.y + b.y + c.y) / 3, (a.z + b.z + c.z) / 3
+				for _, bx in ipairs(boxes) do
+					if x >= bx[1] and x <= bx[2] and y >= bx[3] and y <= bx[4] and z >= bx[5] and z <= bx[6] then
+						result[mats[t.mat]] = true
+						break
+					end
 				end
 			end
 		end
+		return result
 	end
-	return result
-end
 
-local function isGlass(material, r, g, b, a)
-	return a < 255 and math.abs(r - g) < 16 and math.abs(g - b) < 16 and textureName(material) == "vehiclegeneric256"
-end
+	local function isGlass(material, r, g, b, a)
+		return a < 255 and math.abs(r - g) < 16 and math.abs(g - b) < 16 and textureName(material) == "vehiclegeneric256"
+	end
 
--- Цвет стекла при тонировке level (1..4 = 25..100%): пропускает (1 - k) света
-local function tintColor(r, g, b, a, level)
-	local k = level / 4
-	local dim = (1 - k) * (1 - k)
-	return math.floor(r * dim), math.floor(g * dim), math.floor(b * dim), 255 - math.floor((255 - a) * (1 - k))
-end
-assert(select(4, tintColor(255, 255, 255, 128, 4)) == 255 and tintColor(255, 255, 255, 128, 4) == 0)
+	-- Цвет стекла при тонировке level (1..4 = 25..100%): пропускает (1 - k) света
+	local function tintColor(r, g, b, a, level)
+		local k = level / 4
+		local dim = (1 - k) * (1 - k)
+		return math.floor(r * dim), math.floor(g * dim), math.floor(b * dim), 255 - math.floor((255 - a) * (1 - k))
+	end
+	assert(select(4, tintColor(255, 255, 255, 128, 4)) == 255 and tintColor(255, 255, 255, 128, 4) == 0)
 
-local function forEachObject(car, fn)
-	for _, comp in ipairs(mad.get_all_vehicle_components(car)) do
-		for _, obj in ipairs(comp:get_objects()) do
-			fn(obj)
+	local function forEachObject(car, fn)
+		for _, comp in ipairs(mad.get_all_vehicle_components(car)) do
+			for _, obj in ipairs(comp:get_objects()) do
+				fn(obj)
+			end
 		end
 	end
-end
 
--- mats - материалы, которым мы задали цвет. Сбрасываем только их: reset_color на краске
--- кузова портил цвета (новая машина получала цвета прошлой)
-local function applyTint(car, level, mats)
-	local seen = {}
-	forEachObject(car, function(obj)
-		local open = obj:get_atomic_flag(ATOMIC_WINDOW_OPEN)
-		local over = glassOverLights(obj:get_pointer())
-		for _, mat in ipairs(obj:get_materials()) do
-			local p = mat:get_pointer()
-			if not seen[p] then
-				seen[p] = true
-				if open then
-					if mats[p] then
-						mat:reset_color()   -- окно опущено: игра прячет стекло сама
-						mats[p] = nil
-					end
-				else
-					local r, g, b, a = mat:get_color()
-					if mats[p] or (not over[p] and isGlass(p, r, g, b, a)) then
-						if not mats[p] then
-							mats[p] = { r, g, b, a } -- исходный цвет: get_color после set_color не доверяем
+	-- mats - материалы, которым мы задали цвет. Сбрасываем только их: reset_color на краске
+	-- кузова портил цвета (новая машина получала цвета прошлой)
+	local function applyTint(car, level, mats)
+		local seen = {}
+		forEachObject(car, function(obj)
+			local open = obj:get_atomic_flag(ATOMIC_WINDOW_OPEN)
+			local over = glassOverLights(obj:get_pointer())
+			for _, mat in ipairs(obj:get_materials()) do
+				local p = mat:get_pointer()
+				if not seen[p] then
+					seen[p] = true
+					if open then
+						if mats[p] then
+							mat:reset_color()   -- окно опущено: игра прячет стекло сама
+							mats[p] = nil
 						end
-						local c = mats[p]
-						mat:set_color(tintColor(c[1], c[2], c[3], c[4], level))
+					else
+						local r, g, b, a = mat:get_color()
+						if mats[p] or (not over[p] and isGlass(p, r, g, b, a)) then
+							if not mats[p] then
+								mats[p] = { r, g, b, a } -- исходный цвет: get_color после set_color не доверяем
+							end
+							local c = mats[p]
+							mat:set_color(tintColor(c[1], c[2], c[3], c[4], level))
+						end
 					end
 				end
 			end
-		end
-	end)
-end
+		end)
+	end
 
-local function resetTint(car, mats)
-	forEachObject(car, function(obj)
-		for _, mat in ipairs(obj:get_materials()) do
-			if mats[mat:get_pointer()] then
-				mat:reset_color()
+	function resetTint(car, mats)
+		forEachObject(car, function(obj)
+			for _, mat in ipairs(obj:get_materials()) do
+				if mats[mat:get_pointer()] then
+					mat:reset_color()
+				end
+			end
+		end)
+	end
+
+	-- Своя машина с видом из салона - изнутри стёкла не затемняем
+	local function isFirstPersonIn(car)
+		local active = memory.getuint8(CAMERA_ACTIVE_CAM)
+		if active > 2 then
+			active = 0
+		end
+		if memory.getuint16(CAMERA_CAMS + active * CAM_SIZE + CAM_MODE) == MODE_1STPERSON then
+			return true
+		end
+		local cx, cy, cz = getActiveCameraCoordinates()
+		local x, y, z = getCarCoordinates(car)
+		return getDistanceBetweenCoords3d(cx, cy, cz, x, y, z) < FIRST_PERSON_CAM_DIST
+	end
+
+	-- Каждый кадр: поставить/снять тонировку машинам в стриме
+	function updateTint()
+		if not mad then
+			return
+		end
+
+		local want = {}
+		for id, level in pairs(cfg.sync_tint == 1 and tint or {}) do
+			local ok, car = sampGetCarHandleBySampVehicleId(id)
+			if ok and doesVehicleExist(car) then
+				want[car] = level
 			end
 		end
-	end)
-end
+		if isCharInAnyCar(PLAYER_PED) then
+			local car = storeCarCharIsInNoSave(PLAYER_PED)
+			if want[car] and isFirstPersonIn(car) then
+				want[car] = nil
+			end
+		end
 
--- Своя машина с видом из салона - изнутри стёкла не затемняем
-local function isFirstPersonIn(car)
-	local active = memory.getuint8(CAMERA_ACTIVE_CAM)
-	if active > 2 then
-		active = 0
-	end
-	if memory.getuint16(CAMERA_CAMS + active * CAM_SIZE + CAM_MODE) == MODE_1STPERSON then
-		return true
-	end
-	local cx, cy, cz = getActiveCameraCoordinates()
-	local x, y, z = getCarCoordinates(car)
-	return getDistanceBetweenCoords3d(cx, cy, cz, x, y, z) < FIRST_PERSON_CAM_DIST
-end
+		-- Handle машины мог достаться новой машине: её не трогаем, запись забываем
+		for car, st in pairs(tinted) do
+			local same = doesVehicleExist(car) and getCarPointer(car) == st.ptr
+			if not same or not want[car] then
+				if same then
+					pcall(resetTint, car, st.mats)
+				end
+				tinted[car] = nil
+			end
+		end
 
--- Каждый кадр: поставить/снять тонировку машинам в стриме
-local function updateTint()
-	if not mad then
-		return
-	end
-
-	local want = {}
-	for id, level in pairs(tint) do
-		local ok, car = sampGetCarHandleBySampVehicleId(id)
-		if ok and doesVehicleExist(car) then
-			want[car] = level
+		local now = os.clock()
+		for car, level in pairs(want) do
+			local st = tinted[car]
+			if not st then
+				st = { ptr = getCarPointer(car), mats = {}, at = 0 }
+				tinted[car] = st
+			end
+			if st.level ~= level or now - st.at >= TINT_REAPPLY then
+				st.level, st.at = level, now -- и при ошибке: не повторять её каждый кадр
+				local ok, err = pcall(applyTint, car, level, st.mats)
+				if not ok then
+					log("tint car %d: %s", car, tostring(err))
+				end
+			end
 		end
 	end
-	if isCharInAnyCar(PLAYER_PED) then
-		local car = storeCarCharIsInNoSave(PLAYER_PED)
-		if want[car] and isFirstPersonIn(car) then
-			want[car] = nil
-		end
-	end
 
-	-- Handle машины мог достаться новой машине: её не трогаем, запись забываем
-	for car, st in pairs(tinted) do
-		local same = doesVehicleExist(car) and getCarPointer(car) == st.ptr
-		if not same or not want[car] then
-			if same then
+	function clearTint()
+		for car, st in pairs(tinted) do
+			if mad and doesVehicleExist(car) and getCarPointer(car) == st.ptr then
 				pcall(resetTint, car, st.mats)
 			end
-			tinted[car] = nil
 		end
+		tint = {}
+		tinted = {}
 	end
-
-	local now = os.clock()
-	for car, level in pairs(want) do
-		local st = tinted[car]
-		if not st then
-			st = { ptr = getCarPointer(car), mats = {}, at = 0 }
-			tinted[car] = st
-		end
-		if st.level ~= level or now - st.at >= TINT_REAPPLY then
-			st.level, st.at = level, now -- и при ошибке: не повторять её каждый кадр
-			local ok, err = pcall(applyTint, car, level, st.mats)
-			if not ok then
-				log("tint car %d: %s", car, tostring(err))
-			end
-		end
-	end
-end
-
-local function clearTint()
-	for car, st in pairs(tinted) do
-		if mad and doesVehicleExist(car) and getCarPointer(car) == st.ptr then
-			pcall(resetTint, car, st.mats)
-		end
-	end
-	tint = {}
-	tinted = {}
 end
 
 local function readHandling(bs)
@@ -878,15 +1040,610 @@ local function readHandling(bs)
 end
 
 ------------------------------------------------------------------------------------------
+-- Снег (как CSnow в мобильном клиенте x64mc): 0 - выключен, 1 - вместо дождя (сила как у
+-- дождя), 2 - всегда. Пока снег включён, капли и брызги дождя не рисуются.
+-- 1 декабря режим "выключен" сам становится "вместо дождя", 1 марта - обратно (раз за сезон).
+--
+-- MoonLoader рисует поверх кадра, без буфера глубины: стены прячут снежинки проверкой
+-- видимости, по несколько снежинок за кадр.
+------------------------------------------------------------------------------------------
+
+local SNOW_OFF, SNOW_RAIN, SNOW_ALWAYS = 0, 1, 2
+local SNOW_MODES = { [SNOW_OFF] = "Выключен", [SNOW_RAIN] = "Вместо дождя", [SNOW_ALWAYS] = "Всегда включен" }
+-- Вне блока - только то, что нужно остальному скрипту (у Lua не больше 200 локальных на файл)
+local applySnowSeason, hideRain, drawSnow
+
+do
+	-- Куб меньше, чем у телефона (16 м), а снежинок больше: в кадр ПК (широкий FOV, высокое
+	-- разрешение) иначе попадали в основном далёкие точки в 1-2 пикселя, и рядом снега не было
+	local SNOW_MAX = 900            -- при интенсивности 100%
+	local SNOW_RADIUS = 12.0        -- половина стороны куба вокруг камеры
+	local SNOW_ABOVE = 12.0         -- снежинки появляются выше камеры...
+	local SNOW_BELOW = 5.0          -- ...и пропадают ниже неё
+	local SNOW_CASTS = 32           -- поисков земли за кадр
+	local SNOW_SIGHTS = 64          -- проверок видимости за кадр
+	local SNOW_DRIFT_MAX = 2.5      -- м/с: снос ветром
+	local SNOW_LINGER = 1.2         -- с: упавшая снежинка ещё видна
+
+	-- GTA SA 1.0 US (gta-reversed)
+	local WEATHER_RAIN = 0xC81324
+	local WEATHER_WIND = 0xC812F0
+	local WEATHER_WIND_DIR = 0xC813E0
+	local WEATHER_UNDERWATERNESS = 0xC8132C
+	local WEATHER_IN_TUNNELNESS = 0xC81334
+	-- CWeather::RenderRainStreaks, CWeather::AddRain - void __cdecl(): первый байт заменяем на ret
+	local RAIN_FUNCS = { 0x72AF70, 0x72A9A0 }
+	local RET = 0xC3
+
+	local flakes = {}
+	local snowActive = 0
+	local snowTime, snowLast = 0, 0
+	local snowCam = { 0, 0, 0 }
+	local snowSight = 1             -- с какой снежинки продолжить проверки видимости
+	local rainBytes                 -- исходные первые байты RAIN_FUNCS, пока дождь скрыт
+
+	-- Значение сезона на дату: нечётное с 1 декабря до конца февраля, чётное в остальное время
+	local function snowSeason(t)
+		if t.month == 12 then
+			return t.year * 2 + 1
+		elseif t.month <= 2 then
+			return (t.year - 1) * 2 + 1
+		end
+		return t.year * 2
+	end
+	assert(snowSeason({ year = 2026, month = 12 }) == snowSeason({ year = 2027, month = 2 })
+		and snowSeason({ year = 2027, month = 3 }) % 2 == 0 and snowSeason({ year = 2026, month = 11 }) % 2 == 0)
+
+	-- Раз за сезон: 1 декабря "выключен" -> "вместо дождя", 1 марта - обратно
+	function applySnowSeason()
+		local season = snowSeason(os.date("*t"))
+		if season ~= cfg.season then
+			if season % 2 == 1 and cfg.mode == SNOW_OFF then
+				cfg.mode = SNOW_RAIN
+			elseif season % 2 == 0 and cfg.mode == SNOW_RAIN then
+				cfg.mode = SNOW_OFF
+			end
+			cfg.season = season
+			saveConfig()
+		end
+	end
+
+	function hideRain(hide)
+		if hide and not rainBytes then
+			rainBytes = {}
+			for i, addr in ipairs(RAIN_FUNCS) do
+				rainBytes[i] = memory.getuint8(addr, true)
+				memory.setuint8(addr, RET, true)
+			end
+		elseif not hide and rainBytes then
+			for i, addr in ipairs(RAIN_FUNCS) do
+				-- другой мод мог перехватить функцию после нас - тогда его байт не трогаем
+				if memory.getuint8(addr, true) == RET then
+					memory.setuint8(addr, rainBytes[i], true)
+				end
+			end
+			rainBytes = nil
+		end
+	end
+
+	-- 0..1; 0 - снега в этом кадре нет.
+	-- shortcut: нет проверки CCullZones::CamNoRain (зоны "без дождя" под мостами), крыши ловит поиск земли
+	local function snowIntensity()
+		if cfg.mode == SNOW_OFF or getActiveInterior() ~= 0 or memory.getfloat(WEATHER_UNDERWATERNESS) > 0.0
+			or memory.getfloat(WEATHER_IN_TUNNELNESS) > 0.5 then
+			return 0.0
+		end
+		local rain = math.min(math.max(memory.getfloat(WEATHER_RAIN), 0.0), 1.0)
+		return cfg.mode == SNOW_ALWAYS and math.max(rain, 0.6) or rain
+	end
+
+	local function respawnFlake(f, cx, cy, cz, top)
+		f.x = cx + (math.random() * 2 - 1) * SNOW_RADIUS
+		f.y = cy + (math.random() * 2 - 1) * SNOW_RADIUS
+		f.z = top and cz + SNOW_ABOVE * (0.5 + math.random() * 0.5) or cz - SNOW_BELOW + math.random() * (SNOW_ABOVE + SNOW_BELOW)
+		f.speed = 0.9 + math.random() * 0.7
+		f.phase = math.random() * 6.2832
+		f.size = 0.04 + math.random() * 0.04
+		f.landed = -1.0             -- <0 падает, иначе секунд с приземления
+		f.needGround = true
+		f.visible = false
+	end
+
+	-- Первая крыша, машина или объект над землёй в столбце снежинки
+	local function findGround(f, cz)
+		local ok, cp = processLineOfSight(f.x, f.y, cz + 40.0, f.x, f.y, cz - 40.0, true, true, false, true, false, false, false, false)
+		f.groundZ = ok and cp.pos[3] or -10000.0
+		f.needGround = false
+		if f.z < f.groundZ then
+			f.landed = SNOW_LINGER  -- под крышей: туда снег не попадает
+		end
+	end
+
+	function drawSnow()
+		local now = localClock()
+		local dt = math.min(math.max(now - snowLast, 0.0), 0.1)
+		snowLast = now
+
+		local intensity = snowIntensity()
+		local active = math.floor(SNOW_MAX * intensity * cfg.density / 100)
+		if active == 0 then
+			snowActive = 0
+			return
+		end
+
+		local cx, cy, cz = getActiveCameraCoordinates()
+		-- Телепорт, спавн: начинаем заново вокруг новой точки
+		if math.abs(cx - snowCam[1]) > SNOW_RADIUS or math.abs(cy - snowCam[2]) > SNOW_RADIUS
+			or math.abs(cz - snowCam[3]) > SNOW_ABOVE then
+			snowActive = 0
+		end
+		snowCam[1], snowCam[2], snowCam[3] = cx, cy, cz
+		for i = snowActive + 1, active do
+			flakes[i] = flakes[i] or {}
+			respawnFlake(flakes[i], cx, cy, cz, false)
+		end
+		snowActive = active
+
+		snowTime = snowTime + dt
+		local drift = 0.5 + memory.getfloat(WEATHER_WIND) * 2.0
+		local wx, wy = memory.getfloat(WEATHER_WIND_DIR) * drift, memory.getfloat(WEATHER_WIND_DIR + 4) * drift
+		-- Сильный снос гонит снежинки через край куба: снег шёл бы только с одной стороны
+		if wx ~= wx or wy ~= wy then
+			wx, wy = 0.0, 0.0
+		end
+		wx = math.min(math.max(wx, -SNOW_DRIFT_MAX), SNOW_DRIFT_MAX)
+		wy = math.min(math.max(wy, -SNOW_DRIFT_MAX), SNOW_DRIFT_MAX)
+
+		local casts = 0
+		for i = 1, active do
+			local f = flakes[i]
+			if f.landed >= 0.0 then
+				f.landed = f.landed + dt
+				if f.landed > SNOW_LINGER then
+					respawnFlake(f, cx, cy, cz, true)
+				end
+			else
+				f.z = f.z - f.speed * dt
+				f.x = f.x + (wx + math.sin(snowTime * 1.3 + f.phase) * 0.35) * dt
+				f.y = f.y + (wy + math.cos(snowTime * 1.1 + f.phase) * 0.35) * dt
+
+				-- Куб едет за камерой: вышедшая с одной стороны снежинка входит с другой
+				if f.x - cx > SNOW_RADIUS then f.x = f.x - 2 * SNOW_RADIUS; f.needGround = true
+				elseif f.x - cx < -SNOW_RADIUS then f.x = f.x + 2 * SNOW_RADIUS; f.needGround = true end
+				if f.y - cy > SNOW_RADIUS then f.y = f.y - 2 * SNOW_RADIUS; f.needGround = true
+				elseif f.y - cy < -SNOW_RADIUS then f.y = f.y + 2 * SNOW_RADIUS; f.needGround = true end
+				if f.z < cz - SNOW_BELOW or f.z > cz + SNOW_ABOVE + 4.0 then
+					respawnFlake(f, cx, cy, cz, true)
+				end
+
+				if f.needGround and casts < SNOW_CASTS then
+					casts = casts + 1
+					findGround(f, cz)
+				end
+				if not f.needGround and f.landed < 0.0 and f.z <= f.groundZ then
+					f.z = f.groundZ + 0.03
+					f.landed = 0.0
+				end
+			end
+		end
+
+		-- shortcut: видимость обновляется по кругу (~0.25 с на все), снежинка у края стены может мелькнуть
+		-- при большой интенсивности - больше проверок, чтобы круг не растягивался
+		for _ = 1, math.min(math.max(SNOW_SIGHTS, math.ceil(active / 16)), active) do
+			if snowSight > active then
+				snowSight = 1
+			end
+			local f = flakes[snowSight]
+			f.visible = isLineOfSightClear(cx, cy, cz, f.x, f.y, f.z, true, false, false, true, false)
+			snowSight = snowSight + 1
+		end
+
+		local px, py, pz = getActiveCameraPointAt()
+		local fx, fy, fz = px - cx, py - cy, pz - cz
+		local len = math.sqrt(fx * fx + fy * fy + fz * fz)
+		if len < 0.001 then
+			return
+		end
+		fx, fy, fz = fx / len, fy / len, fz / len
+
+		-- Ночью тусклее, иначе снежинки светятся в темноте
+		local hour = getTimeOfDay()
+		local light = (hour >= 7 and hour < 20) and 1.0 or (hour == 6 or hour == 20) and 0.75 or 0.5
+		local rgb = math.floor(235 * light) * 0x10101
+		local _, sh = getScreenResolution()
+		local scale = sh * 0.35     -- метры -> пиксели на расстоянии 1 м (FOV ~70)
+		local k = cfg.snow_size / 100  -- размер из /sfrp
+
+		for i = 1, active do
+			local f = flakes[i]
+			-- ждущие поиска земли тоже рисуем: иначе у края куба, куда переносятся снежинки, пусто
+			if f.visible and f.landed <= SNOW_LINGER then
+				local dx, dy, dz = f.x - cx, f.y - cy, f.z - cz
+				if dx * fx + dy * fy + dz * fz >= 0.3 then  -- не за камерой
+					local dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+					local a = math.min(1.0, (dist - 0.5) / 1.5) * math.min(1.0, (SNOW_RADIUS * 1.2 - dist) / (SNOW_RADIUS * 0.4))
+					if f.landed >= 0.0 then
+						a = a * (1.0 - f.landed / SNOW_LINGER)
+					end
+					if a > 0.0 then
+						local alpha = math.floor(220 * a * math.min(1.0, 0.5 + intensity))
+						local size = math.min(6.0 * k, math.max(1.5, f.size * scale / dist * k))
+						local sx, sy = convert3DCoordsToScreen(f.x, f.y, f.z)
+						renderDrawPolygon(sx, sy, size, size, 6, 0, alpha * 0x1000000 + rgb)
+					end
+				end
+			end
+		end
+	end
+end
+
+------------------------------------------------------------------------------------------
+-- Проверка версии и обновление: version.txt ("1.2.3") и sfrp.lua из репозитория на GitHub.
+-- Обновление - только по кнопке в /sfrp. Скачанный файл проверяем (компилируется, в нём
+-- версия из version.txt), старый остаётся рядом как sfrp.lua.bak, скрипт перезапускается.
+-- MoonAdditions.dll не обновляется: библиотека загружена в игру.
+------------------------------------------------------------------------------------------
+
+local SCRIPT_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/sfrp.lua"
+local UPDATE_TIMEOUT = 30.0     -- с: скачивание не закончилось - можно нажать ещё раз
+
+local updateVersion             -- новая версия на GitHub; nil - нет или не проверяли
+local updateChecked = false     -- проверили, новее нет
+local updateStarted             -- localClock() начала скачивания; nil - не качаем
+local reloadPending = false     -- файл заменён: перезапуск из main (не из колбэка скачивания)
+
+local function readFile(path)
+	local f = io.open(path, "rb")
+	if not f then
+		return nil
+	end
+	local text = f:read("*a")
+	f:close()
+	return text
+end
+
+local function checkVersion()
+	local path = os.getenv("TEMP") .. "\\sfrp-version.txt"
+	os.remove(path)
+	-- ?t= - мимо кэша WinINet
+	downloadUrlToFile(VERSION_URL .. "?t=" .. os.time(), path, function(_, status)
+		if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then
+			return
+		end
+		local latest = (readFile(path) or ""):match("^%s*(%d+%.%d+%.%d+)")
+		os.remove(path)
+		if not latest then
+			log("version check: no version in %s", VERSION_URL)
+		elseif versionCode(latest) > versionCode(VERSION) then
+			updateVersion = latest
+		else
+			updateChecked = true
+		end
+	end)
+end
+
+-- Ставит скачанный файл на место текущего. nil - успех, иначе причина для чата
+local function installUpdate(path, expected)
+	local code = readFile(path)
+	if not code or #code < 1000 then
+		return "файл не скачался"
+	end
+	if code:match('\nlocal VERSION = "(%d+%.%d+%.%d+)"') ~= expected then
+		return "в файле другая версия"
+	end
+	local ok, err = loadstring(code, "=sfrp.lua")
+	if not ok then
+		log("update: %s", tostring(err))
+		return "файл повреждён"
+	end
+
+	local target = thisScript().path
+	local backup = target .. ".bak"
+	os.remove(backup)
+	if not os.rename(target, backup) then
+		return "нет доступа к " .. target
+	end
+	local f = io.open(target, "wb")
+	local written = f and f:write(code) ~= nil
+	if f then
+		f:close()
+	end
+	if not written then
+		os.remove(target)
+		os.rename(backup, target)
+		return "не удалось записать " .. target
+	end
+	return nil
+end
+
+local function startUpdate()
+	if not updateVersion or (updateStarted and localClock() - updateStarted < UPDATE_TIMEOUT) then
+		return
+	end
+	local expected = updateVersion
+	local path = os.getenv("TEMP") .. "\\sfrp-update.lua"
+	os.remove(path)
+	updateStarted = localClock()
+	chat("Скачиваю версию " .. hl(expected) .. "...")
+	downloadUrlToFile(SCRIPT_URL .. "?t=" .. os.time(), path, function(_, status)
+		if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then
+			return
+		end
+		local err = installUpdate(path, expected)
+		os.remove(path)
+		updateStarted = nil
+		if err then
+			chat("Обновить не удалось: " .. err .. ". Скачать вручную: " .. hl(DOWNLOAD_SITE))
+		else
+			updateVersion = nil
+			chat("Скрипт обновлён до версии " .. hl(expected) .. ", перезапускаю.")
+			reloadPending = true
+		end
+	end)
+end
+
+------------------------------------------------------------------------------------------
+-- Меню /sfrp (mimgui; без него команда пишет в чат, что меню нет). Стиль - как у таблицы
+-- игроков nyt_scoreboard. Строки ImGui - UTF-8, а скрипт в CP1251: перевод через u8().
+------------------------------------------------------------------------------------------
+
+-- Вне блока - только то, что нужно остальному скрипту (у Lua не больше 200 локальных на файл)
+local menuOpen, initMenu, toggleMenu
+
+do
+	local imgui                     -- mimgui; nil - меню нет
+	local menuFont
+	-- Буферы виджетов, общие для всех полей: значение из cfg кладём прямо перед виджетом
+	local boolBuf, intBuf, floatBuf, colorBuf
+
+	local MENU_WIDTH = 320
+
+	local function u8(s)
+		return (s:gsub("[\128-\255]", function(c)
+			local b = c:byte()
+			local code = b >= 0xC0 and b - 0xC0 + 0x410 or b == 0xA8 and 0x401 or b == 0xB8 and 0x451 or nil
+			if not code then
+				return "?"
+			end
+			return string.char(0xC0 + math.floor(code / 64), 0x80 + code % 64)
+		end))
+	end
+	assert(u8("\192\255\168\184") == "\208\144\209\143\208\129\209\145") -- АяЁё
+
+	-- "(?)" справа от последнего элемента, текст - при наведении
+	local function hint(text)
+		imgui.SameLine()
+		imgui.TextDisabled("(?)")
+		if imgui.IsItemHovered() then
+			imgui.SetTooltip("%s", u8(text))
+		end
+	end
+
+	-- Возвращает: нажали ли, новое значение
+	local function checkbox(label, value)
+		boolBuf[0] = value
+		local changed = imgui.Checkbox(u8(label), boolBuf)
+		return changed, boolBuf[0]
+	end
+
+	local function configCheckbox(label, key)
+		local changed, on = checkbox(label, cfg[key] == 1)
+		if changed then
+			setConfig(key, on and 1 or 0)
+		end
+		return changed, on
+	end
+
+	-- Подпись сверху, ползунок во всю ширину окна
+	local function configSlider(label, key, format)
+		local c = CONFIG[key]
+		imgui.Text(u8(label))
+		imgui.PushItemWidth(-1)
+		if c[4] then
+			floatBuf[0] = cfg[key]
+			if imgui.SliderFloat("##" .. key, floatBuf, c[2], c[3], u8(format)) then
+				setConfig(key, floatBuf[0])
+			end
+		else
+			intBuf[0] = cfg[key]
+			if imgui.SliderInt("##" .. key, intBuf, c[2], c[3], u8(format)) then
+				setConfig(key, intBuf[0])
+			end
+		end
+		imgui.PopItemWidth()
+	end
+
+	local function configColor(label, key)
+		local c = cfg[key]
+		colorBuf[0] = math.floor(c / 0x10000) / 255
+		colorBuf[1] = math.floor(c / 0x100) % 0x100 / 255
+		colorBuf[2] = c % 0x100 / 255
+		if imgui.ColorEdit3(u8(label), colorBuf, imgui.ColorEditFlags.NoInputs) then
+			local function byte(f)
+				return math.floor(math.min(math.max(f, 0), 1) * 255 + 0.5)
+			end
+			setConfig(key, byte(colorBuf[0]) * 0x10000 + byte(colorBuf[1]) * 0x100 + byte(colorBuf[2]))
+		end
+	end
+
+	local function drawMenu()
+		local w, h = getScreenResolution()
+		imgui.SetNextWindowPos(imgui.ImVec2(w / 2, h / 2), imgui.Cond.FirstUseEver, imgui.ImVec2(0.5, 0.5))
+		-- Ширина постоянная: элементы шириной -1 (во всё окно) не раздувают окно с AlwaysAutoResize
+		imgui.SetNextWindowSizeConstraints(imgui.ImVec2(MENU_WIDTH, 0), imgui.ImVec2(MENU_WIDTH, h))
+		imgui.Begin("##sfrp", menuOpen, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoCollapse)
+
+		imgui.BeginGroup()
+		imgui.PushStyleVarVec2(imgui.StyleVar.ItemSpacing, imgui.ImVec2(0, 2))
+		imgui.PushFont(menuFont)
+		imgui.Text("San Fierro RolePlay")
+		imgui.PopFont()
+		imgui.TextDisabled(u8("Настройки, версия ") .. VERSION)
+		imgui.PopStyleVar(1)
+		imgui.EndGroup()
+
+		imgui.SameLine(MENU_WIDTH - 30)
+		if imgui.Button("X", imgui.ImVec2(20, 20)) then
+			menuOpen[0] = false
+		end
+
+		imgui.Separator()
+		if updateVersion or updateStarted then
+			local label = updateStarted and "Скачивание..." or "Обновить скрипт до " .. updateVersion
+			if imgui.Button(u8(label), imgui.ImVec2(-1, 0)) and not updateStarted then
+				startUpdate()
+			end
+		end
+
+		local open = imgui.TreeNodeFlags.DefaultOpen
+		if imgui.CollapsingHeader(u8("Снег"), open) then
+			for mode = SNOW_OFF, SNOW_ALWAYS do
+				if imgui.RadioButtonBool(u8(SNOW_MODES[mode]), cfg.mode == mode) and cfg.mode ~= mode then
+					setConfig("mode", mode)
+				end
+			end
+			configSlider("Интенсивность", "density", "%d%%")
+			configSlider("Размер снежинок", "snow_size", "%d%%")
+		end
+
+		if imgui.CollapsingHeader(u8("Синхронизация"), open) then
+			configCheckbox("Показывать, кто печатает", "show_typing")
+			hint("Значок клавиатуры у игроков, которые пишут в чат.")
+			configCheckbox("Сообщать, что я печатаю", "send_typing")
+			hint("Выключено - другие игроки не увидят значок у вас.")
+			configCheckbox("Синхронизировать тонировку", "sync_tint")
+			hint("Тонировка стёкол, которую ставят в СТО.\nВыключено - стёкла всех машин без тонировки.")
+			local changed, on = configCheckbox("Синхронизировать handling", "sync_handling")
+			if changed and not on then
+				detachAll()
+			end
+			hint("Дрифт-тюнинг и клиренс, которые ставят в СТО.\nВыключено - все машины ездят и стоят как стоковые.")
+		end
+
+		if has(F_TRACERS) and imgui.CollapsingHeader(u8("Трассера выстрелов")) then
+			local changed, on = configCheckbox("Показывать трассера (/tracers)", "tracers")
+			if changed then
+				tracersEnabled = on
+				tracers = {}
+			end
+			configSlider("Время показа", "tracer_life", "%d с")
+			configSlider("Сколько хранить (самые старые удаляются)", "tracer_max", "%d")
+			configSlider("Толщина линии", "tracer_width", "%.1f")
+			configCheckbox("Подписи: ники и транспорт", "tracer_names")
+			configColor("Промах", "tracer_c0")
+			configColor("Попадание в игрока", "tracer_c1")
+			configColor("Попадание в транспорт", "tracer_c2")
+			configColor("Попадание в объект", "tracer_c3")
+			if imgui.Button(u8("Очистить трассера"), imgui.ImVec2(-1, 0)) then
+				tracers = {}
+			end
+		end
+
+		if imgui.CollapsingHeader(u8("Прочее")) then
+			configCheckbox("Сообщение о скрипте после входа", "join_info")
+			configCheckbox("Проверять обновления", "check_updates")
+			hint("Через 30 с после запуска - есть ли новая версия на GitHub.")
+			if not updateVersion and not updateStarted then
+				if imgui.Button(u8("Проверить сейчас"), imgui.ImVec2(-1, 0)) then
+					checkVersion()
+				end
+				if updateChecked then
+					imgui.TextDisabled(u8("Установлена последняя версия."))
+				end
+			end
+		end
+
+		imgui.End()
+	end
+
+	-- Стиль окна - из nyt_scoreboard.lua
+	local function applyMenuStyle()
+		local style = imgui.GetStyle()
+		style.WindowBorderSize = 0.0
+		style.WindowRounding = 10.0
+		style.PopupBorderSize = 0.0
+		style.PopupRounding = 10.0
+		style.ChildRounding = 0.0
+		style.WindowTitleAlign = imgui.ImVec2(0.5, 0.5)
+		style.FrameRounding = 5.0
+		style.ItemSpacing = imgui.ImVec2(10.0, 5.0)
+		style.ScrollbarSize = 15.0
+		style.ScrollbarRounding = 0.0
+		style.GrabMinSize = 12.0      -- у scoreboard 50: ползунок перекрывал значение на себе
+		style.GrabRounding = 4.0
+		style.WindowPadding = imgui.ImVec2(10.0, 10.0)
+		style.FramePadding = imgui.ImVec2(5.0, 3.0)  -- текст по центру высоты поля
+		style.ButtonTextAlign = imgui.ImVec2(0.5, 0.5)
+		style.IndentSpacing = 10.0
+
+		local c = style.Colors
+		local v = imgui.ImVec4
+		c[imgui.Col.Text] = v(1.0, 1.0, 1.0, 1.0)
+		c[imgui.Col.TextDisabled] = v(0.7, 0.7, 0.7, 1.0)
+		c[imgui.Col.WindowBg] = v(0.1, 0.1, 0.1, 0.9)
+		c[imgui.Col.ChildBg] = v(0.15, 0.15, 0.15, 0.9)
+		c[imgui.Col.PopupBg] = v(0.1, 0.1, 0.1, 0.9)
+		c[imgui.Col.Border] = v(0.5, 0.5, 0.5, 1.0)
+		c[imgui.Col.FrameBg] = v(0.15, 0.15, 0.15, 0.9)
+		c[imgui.Col.FrameBgHovered] = v(0.15, 0.15, 0.15, 0.9)
+		c[imgui.Col.FrameBgActive] = v(0.15, 0.15, 0.15, 0.9)
+		c[imgui.Col.CheckMark] = v(0.5, 0.0, 0.0, 1.0)
+		c[imgui.Col.SliderGrab] = v(0.5, 0.0, 0.0, 1.0)
+		c[imgui.Col.SliderGrabActive] = v(0.7, 0.2, 0.2, 0.9)
+		c[imgui.Col.Button] = v(0.25, 0.25, 0.25, 1.0)
+		c[imgui.Col.ButtonHovered] = v(0.6, 0.1, 0.1, 0.9)
+		c[imgui.Col.ButtonActive] = v(0.7, 0.2, 0.2, 0.9)
+		c[imgui.Col.Header] = v(0.5, 0.0, 0.0, 1.0)
+		c[imgui.Col.HeaderHovered] = v(0.6, 0.1, 0.1, 0.9)
+		c[imgui.Col.HeaderActive] = v(0.7, 0.2, 0.2, 0.9)
+		c[imgui.Col.Separator] = v(0.5, 0.0, 0.0, 1.0)
+		c[imgui.Col.SeparatorHovered] = v(0.6, 0.1, 0.1, 0.9)
+		c[imgui.Col.SeparatorActive] = v(0.7, 0.2, 0.2, 0.9)
+	end
+
+	function initMenu()
+		local ok, lib = pcall(require, "mimgui")
+		if not ok then
+			log("menu unavailable: no mimgui (%s)", tostring(lib))
+			return
+		end
+		imgui = lib
+		menuOpen = imgui.new.bool(false)
+		boolBuf = imgui.new.bool(false)
+		intBuf = imgui.new.int(0)
+		floatBuf = imgui.new.float(0)
+		colorBuf = imgui.new.float[3]()
+
+		imgui.OnInitialize(function()
+			applyMenuStyle()
+			-- Основной шрифт mimgui уже trebucbd 14 с кириллицей; заголовок - он же, 18
+			local fonts = imgui.GetIO().Fonts
+			menuFont = fonts:AddFontFromFileTTF(getFolderPath(0x14) .. "\\trebucbd.ttf", 18, nil, fonts:GetGlyphRangesCyrillic())
+		end)
+		imgui.OnFrame(function() return menuOpen[0] end, drawMenu)
+	end
+
+	function toggleMenu()
+		if not imgui then
+			chat("Меню недоступно: установите " .. hl("mimgui") .. " в moonloader/lib.")
+			return
+		end
+		menuOpen[0] = not menuOpen[0]
+	end
+end
+
+------------------------------------------------------------------------------------------
 -- События MoonLoader
 ------------------------------------------------------------------------------------------
 
 local tracersCommand = false
+local menuCommand = false
 
 local function toggleTracers()
 	tracersEnabled = not tracersEnabled
+	setConfig("tracers", tracersEnabled and 1 or 0)
 	tracers = {}
-	sampAddChatMessage(tracersEnabled and "[SFRP] Трассера выстрелов включены." or "[SFRP] Трассера выстрелов отключены.", 0xFFFFFF)
+	chat("Трассера выстрелов " .. hl(tracersEnabled and "включены" or "отключены") .. ".")
 end
 
 local function resetSession()
@@ -901,6 +1658,13 @@ local function resetSession()
 		sampUnregisterChatCommand("tracers")
 		tracersCommand = false
 	end
+	if menuCommand then
+		sampUnregisterChatCommand("sfrp")
+		menuCommand = false
+	end
+	if menuOpen then
+		menuOpen[0] = false
+	end
 end
 
 local function handlePacket(bs)
@@ -910,8 +1674,13 @@ local function handlePacket(bs)
 	if id == ID_HELLO then
 		raknetBitStreamReadInt16(bs)
 		serverFeatures = bit.band(raknetBitStreamReadInt32(bs), features())
+		tracersEnabled = has(F_TRACERS) and cfg.tracers == 1
 		if has(F_TRACERS) and not tracersCommand then
 			tracersCommand = sampRegisterChatCommand("tracers", toggleTracers)
+		end
+		-- Снег и меню - тоже только на сервере с поддержкой (на чужом скрипт ничего не рисует)
+		if serverFeatures ~= 0 and not menuCommand then
+			menuCommand = sampRegisterChatCommand("sfrp", toggleMenu)
 		end
 
 	elseif id == ID_TYPING then
@@ -931,7 +1700,13 @@ local function handlePacket(bs)
 	end
 end
 
+local joined = false             -- пришёл InitGame: представиться заново
+
 function onReceiveRpc(id, bs)
+	if id == RPC_INIT_GAME then
+		joined = true
+		return
+	end
 	if id ~= RPC_WORLD_VEHICLE_REMOVE and id ~= RPC_SERVER_QUIT and id ~= RPC_WORLD_PLAYER_REMOVE then
 		return
 	end
@@ -1011,35 +1786,11 @@ function onScriptTerminate(script, quitGame)
 	if script == thisScript() and not quitGame then
 		detachAll()
 		clearTint()
+		hideRain(false)
+		if cfgDirtyAt then
+			saveConfig()
+		end
 	end
-end
-
-------------------------------------------------------------------------------------------
--- Проверка версии: version.txt ("1.2.3") в репозитории на GitHub
-------------------------------------------------------------------------------------------
-
-local updateNotice              -- текст для чата, когда вышла новая версия
-
-local function checkVersion()
-	local path = os.getenv("TEMP") .. "\\sfrp-version.txt"
-	os.remove(path)
-	-- ?t= - мимо кэша WinINet
-	downloadUrlToFile(VERSION_URL .. "?t=" .. os.time(), path, function(_, status)
-		if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then
-			return
-		end
-		local f = io.open(path, "r")
-		local latest = f and f:read("*a"):match("^%s*(%d+%.%d+%.%d+)")
-		if f then
-			f:close()
-		end
-		os.remove(path)
-		if not latest then
-			log("version check: no version in %s", VERSION_URL)
-		elseif versionCode(latest) > versionCode(VERSION) then
-			updateNotice = string.format("[SFRP] Вышла новая версия скрипта: %s (у вас %s).", latest, VERSION)
-		end
-	end)
 end
 
 local function isPaused()
@@ -1067,10 +1818,15 @@ function main()
 	end
 
 	tracerFont = renderCreateFont("Arial", 8, 5) -- жирный + обводка
+	loadConfig()
+	applySnowSeason()
+	initMenu()
 	local started = localClock()
 	local versionChecked = false
+	local updateNotified = false
 
 	local wasConnected = false
+	local infoAt                -- когда написать в чат о скрипте (после входа)
 	local lastTick = localClock()
 	local resumeUntil = 0
 	local nextHandling = 0
@@ -1082,42 +1838,63 @@ function main()
 			local now = localClock()
 
 			-- Свёрнуто / пауза / большой разрыв кадров (ALT+TAB) - ждём и не трогаем память
+			if reloadPending then
+				reloadPending = false
+				thisScript():reload()
+				return
+			end
+			if cfgDirtyAt and now - cfgDirtyAt > CONFIG_SAVE_DELAY then
+				saveConfig()
+			end
+
 			local paused = isPaused()
 			if paused or now - lastTick > GAP_AS_PAUSE then
 				resumeUntil = now + RESUME_GRACE
 			end
 			lastTick = now
 
-			if paused or now < resumeUntil then
-				return
-			end
-
-			-- GAMESTATE_CONNECTED = 3: (пере)подключились - представляемся серверу
+			-- GAMESTATE_CONNECTED = 3: (пере)подключились - представляемся серверу.
+			-- До проверки паузы: вход почти всегда даёт разрыв кадров (загрузка), и приветствие
+			-- уходило на 2 с позже (а при свёрнутой игре - пока её не развернут). Короткое
+			-- переподключение внутри такой паузы не замечалось вовсе - отсюда и InitGame.
 			local connected = sampGetGamestate() == 3
 			if wasConnected and not connected then
 				detachAll()
 				clearTint()
 			end
-			if connected and not wasConnected then
+			if connected and (not wasConnected or joined) then
+				joined = false
+				detachAll()
 				entries = {}
 				resetSession()
 				sendHello()
+				infoAt = now + INFO_DELAY
 			end
 			wasConnected = connected
+			hideRain(connected and serverFeatures ~= 0 and cfg.mode ~= SNOW_OFF)
+
+			if paused or now < resumeUntil then
+				return
+			end
 
 			if not connected then
 				return
 			end
 
-			if not versionChecked and now - started >= VERSION_CHECK_DELAY then
+			if not versionChecked and cfg.check_updates == 1 and now - started >= VERSION_CHECK_DELAY then
 				versionChecked = true
 				checkVersion()
 			end
+			if infoAt and now >= infoAt then
+				infoAt = nil
+				if serverFeatures ~= 0 and cfg.join_info == 1 then
+					chat(string.format("Скрипт %s | Версия: %s | Настройки: %s", hl("master-script"), hl(VERSION), hl("/sfrp")))
+				end
+			end
 			-- Только на нашем сервере (он ответил на приветствие)
-			if updateNotice and serverFeatures ~= 0 then
-				sampAddChatMessage(updateNotice, 0xFFD030)
-				sampAddChatMessage("[SFRP] Скачать: " .. DOWNLOAD_SITE, 0xFFD030)
-				updateNotice = nil
+			if updateVersion and not updateNotified and serverFeatures ~= 0 then
+				updateNotified = true
+				chat(string.format("Вышла новая версия: %s (у вас %s) | Обновить: %s", hl(updateVersion), hl(VERSION), hl("/sfrp")))
 			end
 
 			updateTyping()
@@ -1126,8 +1903,11 @@ function main()
 			if tracersEnabled then
 				drawTracers()
 			end
+			if serverFeatures ~= 0 then
+				drawSnow()
+			end
 
-			if now >= nextHandling then
+			if cfg.sync_handling == 1 and now >= nextHandling then
 				nextHandling = now + 0.1
 				for vehicleId, e in pairs(entries) do
 					local okEntry, errEntry = pcall(processEntry, vehicleId, e)
