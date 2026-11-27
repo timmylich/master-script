@@ -76,6 +76,11 @@
 Появился ModLoader — скачанное переезжает туда. Проверка по размеру из манифеста; чего нет в манифесте — удаляется.
 Память под `CPedModelInfo` — `allocateMemory` MoonLoader (`ffi.C.malloc` в его LuaJIT не находится).
 
+У главной функции файла не больше 200 локальных (LuaJIT): новое состояние — полями таблиц (`Skins.*`), а не
+`local` на верхнем уровне или в `do`-блоках. Перед выпуском — компиляция настоящим LuaJIT, например
+`python -c "import lupa.luajit21 as L; print(L.LuaRuntime(encoding=None).eval('loadstring')(open('sfrp.lua','rb').read()))"`
+(`pip install lupa`; при ошибке вторым значением — текст ошибки).
+
 Поля handling. Значение — множитель к исходному (0.1–5.0), кроме клиренса:
 
 | Поле | Что меняет |
