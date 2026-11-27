@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.2.0"
+local VERSION = "1.2.1"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -154,6 +154,7 @@ local CONFIG = {
 	join_info = { 1, 0, 1 },                -- сообщение о скрипте после входа
 	check_updates = { 1, 0, 1 },
 	skins_mode = { 3, 0, 3 },              -- скины игроков: 0 - выключены, 1 - качать все, 2 - только нужные, 3 - спросить
+	skins_script_dir = { 0, 0, 1 },        -- нет ModLoader: 1 - хранить скины в папке скрипта (0 - не качать)
 	tracer_life = { 30, 1, 600 },           -- с
 	tracer_max = { 300, 10, 2000 },
 	tracer_width = { 1.5, 1, 5, true },
@@ -1406,7 +1407,14 @@ local Skins = { manifestVersion = 0, total = 0, have = 0, missingBytes = 0, down
 
 do
 	local MANIFEST_URL = "https://" .. DOWNLOAD_SITE .. "/skins/manifest.json"
-	local CACHE = getWorkingDirectory() .. "\\resource\\sfrp\\skins\\"
+	-- Где лежат скачанные DFF/TXD: modloader\sfrp-skins (по просьбе проекта), без ModLoader - папка
+	-- скрипта, если игрок согласился. CACHE = nil - качать некуда. Загружает модели сам скрипт.
+	local MODLOADER = getGameDirectory() .. "\\modloader\\"
+	local MODLOADER_CACHE = MODLOADER .. "sfrp-skins\\"
+	local SCRIPT_CACHE = getWorkingDirectory() .. "\\resource\\sfrp\\skins\\"
+	local CACHE
+	local STORE_DIALOG_ID = 32542
+	local storeAsked = false
 	local MAX_LOADED = 64           -- моделей за сессию (память не освобождаем)
 	local DOWNLOAD_TIMEOUT = 60.0
 	local DIALOG_ID = 32541
@@ -1418,9 +1426,6 @@ do
 	local PED_INFO_SIZE = 0x48
 	local MI_TXD, MI_REFS, MI_RWOBJECT, MI_HITCOL, MI_ANIM = 0xA, 0x8, 0x1C, 0x38, 0x24
 
-	ffi.cdef[[
-		void* malloc(size_t size);
-	]]
 	local AddTxdSlot = ffi.cast("int(__cdecl*)(const char*)", 0x731C80)
 	local LoadTxd = ffi.cast("bool(__cdecl*)(int, const char*)", 0x7320B0)
 	local AddTxdRef = ffi.cast("void(__cdecl*)(int)", 0x731A00)
@@ -1440,6 +1445,7 @@ do
 	local active = {}               -- "id_rev" -> { started }
 	local animShift
 	local prompted = false
+	local recountLater = false
 	local reported = ""
 
 	local function key(id, rev)
@@ -1457,7 +1463,56 @@ do
 	end
 
 	local function cached(e)
-		return fileSize(CACHE .. e.pc.dff.f) == e.pc.dff.s and fileSize(CACHE .. e.pc.txd.f) == e.pc.txd.s
+		return CACHE ~= nil and fileSize(CACHE .. e.pc.dff.f) == e.pc.dff.s and fileSize(CACHE .. e.pc.txd.f) == e.pc.txd.s
+	end
+
+	-- Перенести скачанное из одной папки в другую (появился ModLoader - скины переезжают туда)
+	local function moveFiles(from, to)
+		local handle, name = findFirstFile(from .. "*.*")
+		while handle and name do
+			if name:match("^%d+_%d+%.dff$") or name:match("^%d+_%d+%.txd$") then
+				os.remove(to .. name)
+				os.rename(from .. name, to .. name)
+			end
+			name = findNextFile(handle)
+		end
+		if handle then
+			findClose(handle)
+		end
+	end
+
+	local function pickStore()
+		if doesDirectoryExist(MODLOADER) then
+			createDirectory(MODLOADER_CACHE)
+			if doesDirectoryExist(SCRIPT_CACHE) then
+				moveFiles(SCRIPT_CACHE, MODLOADER_CACHE)
+			end
+			CACHE = MODLOADER_CACHE
+		elseif cfg.skins_script_dir == 1 then
+			createDirectory(SCRIPT_CACHE)
+			CACHE = SCRIPT_CACHE
+		else
+			CACHE = nil
+		end
+	end
+
+	function Skins.storeText()
+		if CACHE == MODLOADER_CACHE then
+			return "Папка: modloader\\sfrp-skins"
+		elseif CACHE then
+			return "ModLoader не найден - скины в папке скрипта (moonloader\\resource\\sfrp\\skins)"
+		end
+		return "ModLoader не найден - скины не скачиваются"
+	end
+
+	function Skins.hasModloader()
+		return CACHE == MODLOADER_CACHE
+	end
+
+	function Skins.setScriptDir(on)
+		setConfig("skins_script_dir", on and 1 or 0)
+		pickStore()
+		recountLater = true
 	end
 
 	local function readPtr(address)
@@ -1501,6 +1556,9 @@ do
 			keep[e.pc.dff.f:lower()] = true
 			keep[e.pc.txd.f:lower()] = true
 		end
+		if not CACHE then
+			return
+		end
 		local handle, name = findFirstFile(CACHE .. "*.*")
 		while handle and name do
 			if name:match("^%d+_%d+%.%a+$") and not keep[name:lower()] then
@@ -1514,7 +1572,7 @@ do
 	end
 
 	local function queueSkin(e)
-		if not cached(e) then
+		if CACHE and not cached(e) then
 			queue[key(e.id, e.rev)] = true
 		end
 	end
@@ -1593,7 +1651,7 @@ do
 			end
 		end
 		Skins.manifestVersion = tonumber(data.v) or Skins.manifestVersion
-		createDirectory(CACHE)
+		pickStore()
 		cleanCache()
 		recount()
 		if cfg.skins_mode == SKINS_ALL then
@@ -1679,9 +1737,14 @@ do
 			return nil
 		end
 
-		-- Своя CPedModelInfo: копия дублирующего скина, свойства педа - от скина голоса
-		local info = ffi.cast("uint8_t*", ffi.C.malloc(PED_INFO_SIZE + 0x10))
-		local address = tonumber(ffi.cast("uintptr_t", info))
+		-- Своя CPedModelInfo: копия дублирующего скина, свойства педа - от скина голоса.
+		-- allocateMemory - память MoonLoader (ffi.C.malloc в его LuaJIT не находится)
+		local address = allocateMemory(PED_INFO_SIZE + 0x10)
+		if not address or address == 0 then
+			log("skin %s: no memory", k)
+			return nil
+		end
+		local info = ffi.cast("uint8_t*", address)
 		ffi.copy(info, ffi.cast("void*", base), PED_INFO_SIZE)
 		ffi.copy(info + 0x28, ffi.cast("uint8_t*", voice) + 0x28, PED_INFO_SIZE - 0x28)
 		memory.setint16(address + MI_REFS, 0, false)
@@ -1782,13 +1845,48 @@ do
 		Skins.dialogOpen = true
 	end
 
+	local function askStore()
+		storeAsked = true
+		local text = "{FFFFFF}Для загружаемых скинов игроков нужен {68A8BA}ModLoader{FFFFFF}:\nскины скачиваются в папку {68A8BA}modloader\\sfrp-skins{FFFFFF}. У вас ModLoader не найден.\n\n"
+			.. "Установите ModLoader в папку игры и перезапустите её - или храните скины\nв папке скрипта (moonloader\\resource\\sfrp\\skins), это тоже работает.\n\n"
+			.. "Все скины одним архивом: {68A8BA}" .. DOWNLOAD_SITE .. "/skins/all.zip{FFFFFF} (распакуйте в папку modloader).\nПоменять выбор можно в {68A8BA}/sfrp{FFFFFF} -> Скины игроков."
+		sampShowDialog(STORE_DIALOG_ID, "{68A8BA}Скины игроков", text, "Папка скрипта", "Не качать", 0)
+		Skins.storeDialogOpen = true
+	end
+
 	function Skins.process(now)
 		if Skins.pendingManifest then
 			local path = Skins.pendingManifest
 			Skins.pendingManifest = nil
 			readManifest(path)
 		end
+		if recountLater then
+			recountLater = false
+			recount()
+			if cfg.skins_mode == SKINS_ALL then
+				Skins.downloadAll()
+			end
+			report()
+		end
 		if not has(F_SKINS) then
+			return
+		end
+		if Skins.storeDialogOpen then
+			local result, button = sampHasDialogRespond(STORE_DIALOG_ID)
+			if result then
+				Skins.storeDialogOpen = false
+				if button == 1 then
+					Skins.setScriptDir(true)
+					chat("Скины игроков будут храниться в папке скрипта. Поменять: " .. hl("/sfrp") .. ".")
+				else
+					chat("Скины игроков не скачиваются: нужен ModLoader. Поменять: " .. hl("/sfrp") .. " -> Скины игроков.")
+				end
+			end
+			return
+		end
+		if not CACHE and cfg.skins_mode ~= SKINS_OFF and not storeAsked and Skins.total > 0
+			and not sampIsDialogActive() and not sampIsChatInputActive() then
+			askStore()
 			return
 		end
 		if Skins.dialogOpen then
@@ -1804,7 +1902,7 @@ do
 				end
 				report()
 			end
-		elseif cfg.skins_mode == SKINS_ASK and not prompted and Skins.total > Skins.have and not sampIsDialogActive() and not sampIsChatInputActive() then
+		elseif CACHE and cfg.skins_mode == SKINS_ASK and not prompted and Skins.total > Skins.have and not sampIsDialogActive() and not sampIsChatInputActive() then
 			prompt()
 		end
 
@@ -1829,7 +1927,12 @@ do
 						if cfg.skins_mode == SKINS_NEEDED or cfg.skins_mode == SKINS_ASK then
 							queueSkin(e)
 						end
-						local custom = loadModel(e, a)
+						local okLoad, custom = pcall(loadModel, e, a)
+						if not okLoad then
+							log("skin %d: load error %s", a.id, tostring(custom))
+							models[key(e.id, e.rev)] = false
+							custom = nil
+						end
 						if custom then
 							a.model = custom
 							setPedModel(ped, custom)
@@ -1864,6 +1967,9 @@ do
 
 	function Skins.clearCache()
 		Skins.restoreAll()
+		if not CACHE then
+			return
+		end
 		local handle, name = findFirstFile(CACHE .. "*.*")
 		while handle and name do
 			if name:match("^%d+_%d+%.%a+") then
@@ -2046,6 +2152,14 @@ do
 				if imgui.RadioButtonBool(u8(SKINS_MODES[mode]), cfg.skins_mode == mode) and cfg.skins_mode ~= mode then
 					Skins.setMode(mode)
 				end
+			end
+			imgui.TextDisabled(u8(Skins.storeText()))
+			if not Skins.hasModloader() then
+				local changed, on = checkbox("Без ModLoader хранить скины в папке скрипта", cfg.skins_script_dir == 1)
+				if changed then
+					Skins.setScriptDir(on)
+				end
+				imgui.TextDisabled(u8("Все скины архивом: " .. DOWNLOAD_SITE .. "/skins/all.zip"))
 			end
 			imgui.TextDisabled(u8(string.format("Скачано %d из %d%s", Skins.have, Skins.total,
 				Skins.total > Skins.have and string.format(", осталось %.1f МБ", Skins.missingBytes / 1048576) or "")))
