@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.2.2"
+local VERSION = "1.2.3"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -1739,9 +1739,11 @@ do
 		end
 
 		-- Своя CPedModelInfo: копия дублирующего скина, свойства педа - от скина голоса.
-		-- allocateMemory - память MoonLoader (ffi.C.malloc в его LuaJIT не находится)
-		local address = allocateMemory(PED_INFO_SIZE + 0x10)
-		if not address or address == 0 then
+		-- Память - VirtualAlloc: её не освободит ни MoonLoader (allocateMemory), ни сборщик мусора Lua,
+		-- а игра держит указатель до выхода. (ffi.C.malloc в LuaJIT MoonLoader не находится.)
+		local mem = ffi.C.VirtualAlloc(nil, 0x1000, 0x3000, 0x04) -- MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE
+		local address = mem ~= nil and tonumber(ffi.cast("uintptr_t", mem)) or 0
+		if address == 0 then
 			log("skin %s: no memory", k)
 			return nil
 		end
@@ -1769,6 +1771,8 @@ do
 		memory.setuint32(MODEL_INFO_PTRS + slot * 4, address, false)
 
 		models[k] = slot
+		Skins.infos = Skins.infos or {}
+		Skins.infos[slot] = { address = address, vtable = readPtr(address) }
 		Skins.loaded = Skins.loaded + 1
 		log("skin %s: model %d", k, slot)
 		return slot
@@ -1935,8 +1939,16 @@ do
 							custom = nil
 						end
 						if custom then
-							a.model = custom
-							setPedModel(ped, custom)
+							-- Описание модели цело (первое поле - таблица функций)? Нет - не подменяем:
+							-- лучше дублирующий скин, чем падение игры при отрисовке
+							local mi = Skins.infos and Skins.infos[custom]
+							if mi and readPtr(MODEL_INFO_PTRS + custom * 4) == mi.address and readPtr(mi.address) == mi.vtable then
+								a.model = custom
+								setPedModel(ped, custom)
+							else
+								log("skin %d: model info %d damaged - not used", a.id, custom)
+								models[key(e.id, e.rev)] = false
+							end
 						end
 					end
 				end
