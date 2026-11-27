@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.1.0"
+local VERSION = "1.2.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -69,10 +69,11 @@ local F_TYPING = 1
 local F_TRACERS = 2
 local F_HANDLING = 4
 local F_TINT = 8
+local F_SKINS = 16                  -- загружаемые скины (пакеты 1006-1008)
 
 -- Без MoonAdditions тонировку не заявляем: сервер покажет игроку окно "как установить"
 local function features()
-	return F_TYPING + F_TRACERS + F_HANDLING + (mad and F_TINT or 0)
+	return F_TYPING + F_TRACERS + F_HANDLING + (mad and F_TINT or 0) + F_SKINS
 end
 
 -- "1.2.3" -> 1002003
@@ -152,6 +153,7 @@ local CONFIG = {
 	tracers = { 0, 0, 1 },                  -- трассера выстрелов (/tracers)
 	join_info = { 1, 0, 1 },                -- сообщение о скрипте после входа
 	check_updates = { 1, 0, 1 },
+	skins_mode = { 3, 0, 3 },              -- скины игроков: 0 - выключены, 1 - качать все, 2 - только нужные, 3 - спросить
 	tracer_life = { 30, 1, 600 },           -- с
 	tracer_max = { 300, 10, 2000 },
 	tracer_width = { 1.5, 1, 5, true },
@@ -1383,6 +1385,505 @@ local function startUpdate()
 end
 
 ------------------------------------------------------------------------------------------
+-- Загружаемые скины игроков (php-api docs/guides/skins.md): сервер шлёт 1006 "у игрока свой
+-- скин", файлы лежат на dl.sf-rp.com/skins (manifest.json). Номер скина (20001+) - номер в
+-- системе; в движке модель кладётся в свободный слот < 20000 (выше - TXD и ресурсы стриминга).
+--
+-- Модель: копия CPedModelInfo дублирующего скина (тот же класс, голос и свойства - как у
+-- скина "голоса"), свой слот TXD, кламп читается штатным RpClumpStreamRead. Педу подменяется
+-- модель, пока у него стоит дублирующая; сервер сменил скин - модель снова чужая, не трогаем.
+-- Ничего не выгружаем до выхода из игры: память - только под скины, которые встретились.
+-- Адреса - GTA SA 1.0 US (gta-reversed / plugin-sdk).
+------------------------------------------------------------------------------------------
+
+local ID_SKIN = 1006            -- s->c: u16 игрок, u32 скин (0 - снят), u16 ревизия, u16 дублирующий, u16 анимации, u16 голос
+local ID_SKIN_MANIFEST = 1007   -- s->c: u32 номер манифеста
+local ID_SKIN_STATE = 1008      -- c->s: u32 номер манифеста, u16 всего, u16 скачано, u8 режим
+-- Режим (cfg.skins_mode): 0 - выключены, 1 - качать всё, 2 - только когда скин надет рядом, 3 - спросить
+local SKINS_OFF, SKINS_ALL, SKINS_NEEDED, SKINS_ASK = 0, 1, 2, 3
+local SKINS_MODES = { [SKINS_ASK] = "Спрашивать", [SKINS_ALL] = "Скачивать все", [SKINS_NEEDED] = "Только нужные (рядом)", [SKINS_OFF] = "Выключены" }
+local Skins = { manifestVersion = 0, total = 0, have = 0, missingBytes = 0, downloading = 0, loaded = 0 }
+
+do
+	local MANIFEST_URL = "https://" .. DOWNLOAD_SITE .. "/skins/manifest.json"
+	local CACHE = getWorkingDirectory() .. "\\resource\\sfrp\\skins\\"
+	local MAX_LOADED = 64           -- моделей за сессию (память не освобождаем)
+	local DOWNLOAD_TIMEOUT = 60.0
+	local DIALOG_ID = 32541
+	local SLOT_FROM, SLOT_TO = 18600, 12000 -- где искать свободные номера моделей (вниз)
+	local ANIM_MAN = 118            -- группа "man" в чистой игре; сдвиг сверяем по скину 7
+
+	local MODEL_INFO_PTRS = 0xA9B0C8
+	local STREAMING_INFO = 0x8E4CC0 -- CStreamingInfo[26316], 0x14 байт, m_nLoadState +0x10
+	local PED_INFO_SIZE = 0x48
+	local MI_TXD, MI_REFS, MI_RWOBJECT, MI_HITCOL, MI_ANIM = 0xA, 0x8, 0x1C, 0x38, 0x24
+
+	ffi.cdef[[
+		void* malloc(size_t size);
+	]]
+	local AddTxdSlot = ffi.cast("int(__cdecl*)(const char*)", 0x731C80)
+	local LoadTxd = ffi.cast("bool(__cdecl*)(int, const char*)", 0x7320B0)
+	local AddTxdRef = ffi.cast("void(__cdecl*)(int)", 0x731A00)
+	local PushCurrentTxd = ffi.cast("void(__cdecl*)(void)", 0x7316A0)
+	local PopCurrentTxd = ffi.cast("void(__cdecl*)(void)", 0x7316B0)
+	local SetCurrentTxd = ffi.cast("void(__cdecl*)(int)", 0x7319C0)
+	local RwStreamOpen = ffi.cast("void*(__cdecl*)(int, int, const char*)", 0x7ECEF0)
+	local RwStreamClose = ffi.cast("int(__cdecl*)(void*, void*)", 0x7ECE20)
+	local RwStreamFindChunk = ffi.cast("int(__cdecl*)(void*, unsigned int, unsigned int*, unsigned int*)", 0x7ED2D0)
+	local RpClumpStreamRead = ffi.cast("void*(__cdecl*)(void*)", 0x74B420)
+	local PedModelInfoSetClump = ffi.cast("void(__thiscall*)(void*, void*)", 0x4C7340)
+
+	local manifest = {}             -- id -> запись манифеста
+	local assigned = {}             -- игрок -> { id, rev, base, anim, voice }
+	local models = {}               -- "id_rev" -> номер модели в движке; false - не вышло
+	local queue = {}                -- "id_rev" -> true (скачать)
+	local active = {}               -- "id_rev" -> { started }
+	local animShift
+	local prompted = false
+	local reported = ""
+
+	local function key(id, rev)
+		return id .. "_" .. rev
+	end
+
+	local function fileSize(path)
+		local f = io.open(path, "rb")
+		if not f then
+			return -1
+		end
+		local size = f:seek("end")
+		f:close()
+		return size
+	end
+
+	local function cached(e)
+		return fileSize(CACHE .. e.pc.dff.f) == e.pc.dff.s and fileSize(CACHE .. e.pc.txd.f) == e.pc.txd.s
+	end
+
+	local function readPtr(address)
+		return memory.getuint32(address, false)
+	end
+
+	local function report()
+		if not has(F_SKINS) then
+			return
+		end
+		local state = Skins.manifestVersion .. "/" .. Skins.total .. "/" .. Skins.have .. "/" .. cfg.skins_mode
+		if state == reported then
+			return
+		end
+		reported = state
+		send(ID_SKIN_STATE, function(bs)
+			raknetBitStreamWriteInt32(bs, Skins.manifestVersion)
+			raknetBitStreamWriteInt16(bs, math.min(Skins.total, 65535))
+			raknetBitStreamWriteInt16(bs, math.min(Skins.have, 65535))
+			raknetBitStreamWriteInt8(bs, cfg.skins_mode)
+		end)
+	end
+
+	local function recount()
+		local total, have, missing = 0, 0, 0
+		for _, e in pairs(manifest) do
+			total = total + 1
+			if cached(e) then
+				have = have + 1
+			else
+				missing = missing + e.pc.dff.s + e.pc.txd.s
+			end
+		end
+		Skins.total, Skins.have, Skins.missingBytes = total, have, missing
+	end
+
+	-- Удалить из кэша то, чего нет в манифесте (старые ревизии и удалённые скины)
+	local function cleanCache()
+		local keep = {}
+		for _, e in pairs(manifest) do
+			keep[e.pc.dff.f:lower()] = true
+			keep[e.pc.txd.f:lower()] = true
+		end
+		local handle, name = findFirstFile(CACHE .. "*.*")
+		while handle and name do
+			if name:match("^%d+_%d+%.%a+$") and not keep[name:lower()] then
+				os.remove(CACHE .. name)
+			end
+			name = findNextFile(handle)
+		end
+		if handle then
+			findClose(handle)
+		end
+	end
+
+	local function queueSkin(e)
+		if not cached(e) then
+			queue[key(e.id, e.rev)] = true
+		end
+	end
+
+	function Skins.downloadAll()
+		for _, e in pairs(manifest) do
+			queueSkin(e)
+		end
+	end
+
+	-- Скачать файл: во временный, по окончании - проверить размер и переименовать
+	local function download(file, size, done)
+		local tmp = CACHE .. file .. ".part"
+		os.remove(tmp)
+		downloadUrlToFile("https://" .. DOWNLOAD_SITE .. "/skins/" .. file, tmp, function(_, status)
+			if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then
+				return
+			end
+			if fileSize(tmp) == size then
+				os.remove(CACHE .. file)
+				os.rename(tmp, CACHE .. file)
+				done(true)
+			else
+				os.remove(tmp)
+				done(false)
+			end
+		end)
+	end
+
+	local function startDownloads(now)
+		for k in pairs(queue) do
+			if Skins.downloading >= 2 then
+				return
+			end
+			queue[k] = nil
+			local id = tonumber(k:match("^(%d+)_"))
+			local e = manifest[id]
+			if e and key(e.id, e.rev) == k and not cached(e) and not active[k] then
+				active[k] = { started = now, left = 2 }
+				Skins.downloading = Skins.downloading + 1
+				local function part(ok)
+					local a = active[k]
+					if not a then
+						return
+					end
+					a.left = a.left - 1
+					if not ok then
+						log("skin %s: download failed", k)
+					end
+					if a.left == 0 then
+						active[k] = nil
+						Skins.downloading = Skins.downloading - 1
+						recount()
+						report()
+					end
+				end
+				download(e.pc.dff.f, e.pc.dff.s, part)
+				download(e.pc.txd.f, e.pc.txd.s, part)
+			end
+		end
+	end
+
+	local function readManifest(path)
+		local text = readFile(path)
+		os.remove(path)
+		local ok, data = pcall(decodeJson, text or "")
+		if not ok or type(data) ~= "table" or type(data.skins) ~= "table" then
+			log("skins: bad manifest")
+			return
+		end
+		manifest = {}
+		for _, e in ipairs(data.skins) do
+			if type(e) == "table" and tonumber(e.id) and e.pc and e.pc.dff and e.pc.txd
+				and tostring(e.pc.dff.f):match("^%d+_%d+%.dff$") and tostring(e.pc.txd.f):match("^%d+_%d+%.txd$") then
+				manifest[tonumber(e.id)] = e
+			end
+		end
+		Skins.manifestVersion = tonumber(data.v) or Skins.manifestVersion
+		createDirectory(CACHE)
+		cleanCache()
+		recount()
+		if cfg.skins_mode == SKINS_ALL then
+			Skins.downloadAll()
+		end
+		report()
+	end
+
+	function Skins.fetchManifest()
+		local path = os.getenv("TEMP") .. "\\sfrp-skins.json"
+		os.remove(path)
+		downloadUrlToFile(MANIFEST_URL .. "?v=" .. Skins.manifestVersion .. "&t=" .. os.time(), path, function(_, status)
+			if status == dlstatus.STATUS_ENDDOWNLOADDATA then
+				Skins.pendingManifest = path
+			end
+		end)
+	end
+
+	-- Свободный номер модели: нет CBaseModelInfo и пустая запись стриминга
+	local function freeSlot()
+		for i = SLOT_FROM, SLOT_TO, -1 do
+			if readPtr(MODEL_INFO_PTRS + i * 4) == 0 then
+				local info = STREAMING_INFO + i * 0x14
+				if memory.getuint32(info + 8, false) == 0 and memory.getuint32(info + 0xC, false) == 0 and memory.getuint8(info + 0x10, false) == 0 then
+					return i
+				end
+			end
+		end
+		return nil
+	end
+
+	local function animGroup(anim)
+		if not animShift then
+			local male = readPtr(MODEL_INFO_PTRS + 7 * 4)
+			animShift = male ~= 0 and memory.getint32(male + MI_ANIM, false) - ANIM_MAN or 0
+			if math.abs(animShift) > 50 then
+				animShift = 0
+			end
+		end
+		return anim + animShift
+	end
+
+	-- Загрузить модель скина в движок; номер модели или nil
+	local function loadModel(e, a)
+		local k = key(e.id, e.rev)
+		if models[k] ~= nil then
+			return models[k] or nil
+		end
+		if Skins.loaded >= MAX_LOADED or not cached(e) then
+			return nil
+		end
+		models[k] = false
+		local base = readPtr(MODEL_INFO_PTRS + a.base * 4)
+		local voice = readPtr(MODEL_INFO_PTRS + (a.voice > 0 and a.voice or a.base) * 4)
+		local slot = freeSlot()
+		if base == 0 or voice == 0 or not slot then
+			log("skin %s: no base model info or free slot", k)
+			return nil
+		end
+
+		local txd = AddTxdSlot("sfskin" .. e.id)
+		if txd < 0 or not LoadTxd(txd, CACHE .. e.pc.txd.f) then
+			log("skin %s: txd failed", k)
+			return nil
+		end
+		AddTxdRef(txd)
+
+		local stream = RwStreamOpen(2, 1, CACHE .. e.pc.dff.f) -- rwSTREAMFILENAME, rwSTREAMREAD
+		if stream == nil then
+			log("skin %s: dff open failed", k)
+			return nil
+		end
+		local clump = nil
+		if RwStreamFindChunk(stream, 0x10, nil, nil) ~= 0 then
+			PushCurrentTxd()
+			SetCurrentTxd(txd)
+			clump = RpClumpStreamRead(stream)
+			PopCurrentTxd()
+		end
+		RwStreamClose(stream, nil)
+		if clump == nil then
+			log("skin %s: clump read failed", k)
+			return nil
+		end
+
+		-- Своя CPedModelInfo: копия дублирующего скина, свойства педа - от скина голоса
+		local info = ffi.cast("uint8_t*", ffi.C.malloc(PED_INFO_SIZE + 0x10))
+		local address = tonumber(ffi.cast("uintptr_t", info))
+		ffi.copy(info, ffi.cast("void*", base), PED_INFO_SIZE)
+		ffi.copy(info + 0x28, ffi.cast("uint8_t*", voice) + 0x28, PED_INFO_SIZE - 0x28)
+		memory.setint16(address + MI_REFS, 0, false)
+		memory.setint16(address + MI_TXD, txd, false)
+		memory.setuint32(address + MI_RWOBJECT, 0, false)
+		memory.setuint32(address + MI_HITCOL, 0, false) -- хит-модель создаётся своя
+		memory.setint32(address + MI_ANIM, animGroup(a.anim), false)
+		PedModelInfoSetClump(info, clump)
+
+		-- Стриминг считает модель загруженной и не трогает её
+		local stInfo = STREAMING_INFO + slot * 0x14
+		memory.setuint16(stInfo, 0xFFFF, false)
+		memory.setuint16(stInfo + 2, 0xFFFF, false)
+		memory.setuint8(stInfo + 6, 0x0A, false) -- GAME_REQUIRED | KEEP_IN_MEMORY
+		memory.setuint8(stInfo + 0x10, 1, false)
+		local txdInfo = STREAMING_INFO + (20000 + txd) * 0x14
+		if memory.getuint8(txdInfo + 0x10, false) == 0 then
+			memory.setuint8(txdInfo + 6, 0x0A, false)
+			memory.setuint8(txdInfo + 0x10, 1, false)
+		end
+		memory.setuint32(MODEL_INFO_PTRS + slot * 4, address, false)
+
+		models[k] = slot
+		Skins.loaded = Skins.loaded + 1
+		log("skin %s: model %d", k, slot)
+		return slot
+	end
+
+	-- CEntity: vtable[5] - SetModelIndex, vtable[8] - DeleteRwObject
+	local function setPedModel(ped, model)
+		local ptr = getCharPointer(ped)
+		if ptr == 0 then
+			return
+		end
+		local vtable = readPtr(ptr)
+		local deleteRw = ffi.cast("void(__thiscall*)(void*)", readPtr(vtable + 8 * 4))
+		local setModel = ffi.cast("void(__thiscall*)(void*, int)", readPtr(vtable + 5 * 4))
+		deleteRw(ffi.cast("void*", ptr))
+		setModel(ffi.cast("void*", ptr), model)
+	end
+
+	local function pedOf(playerId)
+		local me = select(2, sampGetPlayerIdByCharHandle(PLAYER_PED))
+		if playerId == me then
+			return PLAYER_PED
+		end
+		local ok, ped = sampGetCharHandleBySampPlayerId(playerId)
+		return ok and doesCharExist(ped) and ped or nil
+	end
+
+	function Skins.onSkin(bs)
+		local playerId = raknetBitStreamReadInt16(bs)
+		local id = raknetBitStreamReadInt32(bs)
+		local a = { id = id, rev = raknetBitStreamReadInt16(bs), base = raknetBitStreamReadInt16(bs), anim = raknetBitStreamReadInt16(bs), voice = raknetBitStreamReadInt16(bs) }
+		local old = assigned[playerId]
+		if id == 0 or a.base < 1 or a.base > 311 or a.voice > 311 or a.anim < 0 or a.anim > 300 then
+			assigned[playerId] = nil
+			-- Снят, а модель ещё наша - вернуть дублирующую (сервер уже поставил её, но на всякий случай)
+			if old and old.model then
+				local ped = pedOf(playerId)
+				if ped and getCharModel(ped) == old.model then
+					requestModel(old.base)
+					loadAllModelsNow()
+					setPedModel(ped, old.base)
+				end
+			end
+			return
+		end
+		assigned[playerId] = a
+		local e = manifest[id]
+		if (not e or e.rev ~= a.rev) and Skins.manifestVersion > 0 then
+			Skins.fetchManifest() -- скин новее нашего списка
+		end
+		if e and cfg.skins_mode ~= SKINS_OFF then
+			queueSkin(e)
+		end
+	end
+
+	function Skins.onManifest(bs)
+		local version = raknetBitStreamReadInt32(bs)
+		if version ~= Skins.manifestVersion or Skins.total == 0 then
+			Skins.fetchManifest()
+		end
+	end
+
+	function Skins.reset()
+		assigned = {}
+		queue = {}
+		prompted = false
+		reported = ""
+	end
+
+	local function prompt()
+		prompted = true
+		local text = string.format("{FFFFFF}На сервере есть {68A8BA}%d{FFFFFF} загруженных скинов игроков (у вас скачано %d).\nСкачать недостающие: {68A8BA}%.1f МБ{FFFFFF}.\n\nБез них вместо таких скинов вы увидите обычные скины GTA.\nВ {68A8BA}/sfrp{FFFFFF} -> Скины игроков можно выбрать: скачивать все, только те,\nчто надеты рядом, или выключить скины совсем.",
+			Skins.total, Skins.have, Skins.missingBytes / 1048576)
+		sampShowDialog(DIALOG_ID, "{68A8BA}Скины игроков", text, "Скачать", "Позже", 0)
+		Skins.dialogOpen = true
+	end
+
+	function Skins.process(now)
+		if Skins.pendingManifest then
+			local path = Skins.pendingManifest
+			Skins.pendingManifest = nil
+			readManifest(path)
+		end
+		if not has(F_SKINS) then
+			return
+		end
+		if Skins.dialogOpen then
+			local result, button = sampHasDialogRespond(DIALOG_ID)
+			if result then
+				Skins.dialogOpen = false
+				if button == 1 then
+					setConfig("skins_mode", SKINS_ALL)
+					Skins.downloadAll()
+					chat("Скины игроков скачиваются (" .. hl(string.format("%.1f МБ", Skins.missingBytes / 1048576)) .. "). Режим меняется в " .. hl("/sfrp") .. ".")
+				else
+					chat("Скины игроков не скачаны. Включить: " .. hl("/sfrp") .. " -> Скины игроков.")
+				end
+				report()
+			end
+		elseif cfg.skins_mode == SKINS_ASK and not prompted and Skins.total > Skins.have and not sampIsDialogActive() and not sampIsChatInputActive() then
+			prompt()
+		end
+
+		startDownloads(now)
+		for k, a in pairs(active) do
+			if now - a.started > DOWNLOAD_TIMEOUT then
+				active[k] = nil
+				Skins.downloading = math.max(0, Skins.downloading - 1)
+			end
+		end
+
+		if cfg.skins_mode == SKINS_OFF then
+			return
+		end
+		for playerId, a in pairs(assigned) do
+			local ped = pedOf(playerId)
+			if ped then
+				local model = getCharModel(ped)
+				if model == a.base then
+					local e = manifest[a.id]
+					if e and e.rev == a.rev then
+						if cfg.skins_mode == SKINS_NEEDED or cfg.skins_mode == SKINS_ASK then
+							queueSkin(e)
+						end
+						local custom = loadModel(e, a)
+						if custom then
+							a.model = custom
+							setPedModel(ped, custom)
+						end
+					end
+				end
+			end
+		end
+	end
+
+	-- Режим выключили: вернуть всем дублирующие модели
+	function Skins.restoreAll()
+		for playerId, a in pairs(assigned) do
+			local ped = pedOf(playerId)
+			if ped and a.model and getCharModel(ped) == a.model then
+				requestModel(a.base)
+				loadAllModelsNow()
+				setPedModel(ped, a.base)
+			end
+		end
+	end
+
+	function Skins.setMode(mode)
+		setConfig("skins_mode", mode)
+		if mode == SKINS_OFF then
+			Skins.restoreAll()
+		elseif mode == SKINS_ALL then
+			Skins.downloadAll()
+		end
+		report()
+	end
+
+	function Skins.clearCache()
+		Skins.restoreAll()
+		local handle, name = findFirstFile(CACHE .. "*.*")
+		while handle and name do
+			if name:match("^%d+_%d+%.%a+") then
+				os.remove(CACHE .. name)
+			end
+			name = findNextFile(handle)
+		end
+		if handle then
+			findClose(handle)
+		end
+		recount()
+		report()
+	end
+
+	function Skins.forget(playerId)
+		assigned[playerId] = nil
+	end
+end
+
+------------------------------------------------------------------------------------------
 -- Меню /sfrp (mimgui; без него команда пишет в чат, что меню нет). Стиль - как у таблицы
 -- игроков nyt_scoreboard. Строки ImGui - UTF-8, а скрипт в CP1251: перевод через u8().
 ------------------------------------------------------------------------------------------
@@ -1539,6 +2040,25 @@ do
 			end
 		end
 
+		if has(F_SKINS) and imgui.CollapsingHeader(u8("Скины игроков")) then
+			imgui.TextWrapped(u8("Свои модели, которые игроки загрузили на сайте. Без них вы видите вместо таких скинов обычные скины GTA."))
+			for _, mode in ipairs({ SKINS_ASK, SKINS_ALL, SKINS_NEEDED, SKINS_OFF }) do
+				if imgui.RadioButtonBool(u8(SKINS_MODES[mode]), cfg.skins_mode == mode) and cfg.skins_mode ~= mode then
+					Skins.setMode(mode)
+				end
+			end
+			imgui.TextDisabled(u8(string.format("Скачано %d из %d%s", Skins.have, Skins.total,
+				Skins.total > Skins.have and string.format(", осталось %.1f МБ", Skins.missingBytes / 1048576) or "")))
+			if Skins.downloading > 0 then
+				imgui.TextDisabled(u8("Скачивание..."))
+			elseif Skins.total > Skins.have and imgui.Button(u8("Скачать недостающие"), imgui.ImVec2(-1, 0)) then
+				Skins.downloadAll()
+			end
+			if Skins.have > 0 and imgui.Button(u8("Очистить скачанные"), imgui.ImVec2(-1, 0)) then
+				Skins.clearCache()
+			end
+		end
+
 		if imgui.CollapsingHeader(u8("Прочее")) then
 			configCheckbox("Сообщение о скрипте после входа", "join_info")
 			configCheckbox("Проверять обновления", "check_updates")
@@ -1653,6 +2173,7 @@ local function resetSession()
 	tracersEnabled = false
 	tracers = {}
 	clearTint()
+	Skins.reset()
 	-- Команду держим только на сервере, который подтвердил трассера: на чужом /tracers - его
 	if tracersCommand then
 		sampUnregisterChatCommand("tracers")
@@ -1697,6 +2218,12 @@ local function handlePacket(bs)
 		local vehicleId = raknetBitStreamReadInt16(bs)
 		local level = raknetBitStreamReadInt8(bs)
 		tint[vehicleId] = (level >= 1 and level <= 4) and level or nil
+
+	elseif id == ID_SKIN and has(F_SKINS) then
+		Skins.onSkin(bs)
+
+	elseif id == ID_SKIN_MANIFEST and has(F_SKINS) then
+		Skins.onManifest(bs)
 	end
 end
 
@@ -1718,6 +2245,7 @@ function onReceiveRpc(id, bs)
 
 		if id ~= RPC_WORLD_VEHICLE_REMOVE then
 			typing[entityId] = nil
+			Skins.forget(entityId) -- при новом стриме сервер пришлёт скин снова
 		else
 			if buffers[entityId] then
 				-- Снимаем копию до того, как SA-MP удалит машину
@@ -1900,6 +2428,7 @@ function main()
 			updateTyping()
 			drawTyping()
 			updateTint()
+			Skins.process(now)
 			if tracersEnabled then
 				drawTracers()
 			end
