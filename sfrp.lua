@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.2.3"
+local VERSION = "1.3.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -43,6 +43,7 @@ ffi.cdef[[
 
 	void* VirtualAlloc(void* lpAddress, size_t dwSize, unsigned long flAllocationType, unsigned long flProtect);
 	size_t VirtualQuery(const void* lpAddress, MS_MBI* lpBuffer, size_t dwLength);
+	int RemoveDirectoryA(const char* lpPathName);
 
 	typedef struct { float x, y, z; } MS_V3;
 	typedef struct { uint16_t v[3]; uint16_t mat; } MS_TRI;
@@ -73,7 +74,7 @@ local F_SKINS = 16                  -- загружаемые скины (пакеты 1006-1008)
 
 -- Без MoonAdditions тонировку не заявляем: сервер покажет игроку окно "как установить"
 local function features()
-	return F_TYPING + F_TRACERS + F_HANDLING + (mad and F_TINT or 0) + F_SKINS
+	return F_TYPING + F_TRACERS + F_HANDLING + (mad and F_TINT or 0) + F_SKINS + 32 -- 32 - маппинг (Skins.maps.FEATURE)
 end
 
 -- "1.2.3" -> 1002003
@@ -154,7 +155,7 @@ local CONFIG = {
 	join_info = { 1, 0, 1 },                -- сообщение о скрипте после входа
 	check_updates = { 1, 0, 1 },
 	skins_mode = { 3, 0, 3 },              -- скины игроков: 0 - выключены, 1 - качать все, 2 - только нужные, 3 - спросить
-	skins_script_dir = { 0, 0, 1 },        -- нет ModLoader: 1 - хранить скины в папке скрипта (0 - не качать)
+	maps_mode = { 2, 0, 2 },                -- маппинг игроков: 0 - выключен, 1 - качать и показывать, 2 - спросить
 	tracer_life = { 30, 1, 600 },           -- с
 	tracer_max = { 300, 10, 2000 },
 	tracer_width = { 1.5, 1, 5, true },
@@ -1407,15 +1408,12 @@ local Skins = { manifestVersion = 0, total = 0, have = 0, missingBytes = 0, down
 
 do
 	local MANIFEST_URL = "https://" .. DOWNLOAD_SITE .. "/skins/manifest.json"
-	-- Где лежат скачанные DFF/TXD: modloader\sfrp-skins (по просьбе проекта), без ModLoader - папка
-	-- скрипта, если игрок согласился. CACHE = nil - качать некуда. Загружает модели сам скрипт.
-	-- Поля Skins, а не локальные: у главной функции файла не больше 200 локальных (LuaJIT)
+	-- Скачанные DFF/TXD - в modloader\sfrp-skins; без ModLoader (CACHE = nil) скины не качаются.
+	-- Загружает модели сам скрипт. Поля Skins, а не локальные: у главной функции файла не больше
+	-- 200 локальных (LuaJIT)
 	Skins.MODLOADER = getGameDirectory() .. "\\modloader\\"
 	Skins.MODLOADER_CACHE = Skins.MODLOADER .. "sfrp-skins\\"
-	Skins.SCRIPT_CACHE = getWorkingDirectory() .. "\\resource\\sfrp\\skins\\"
-	Skins.STORE_DIALOG_ID = 32542
-	Skins.storeAsked = false
-	Skins.recountLater = false
+	Skins.modloaderNotified = false
 	local CACHE
 	local MAX_LOADED = 64           -- моделей за сессию (память не освобождаем)
 	local DOWNLOAD_TIMEOUT = 60.0
@@ -1467,53 +1465,15 @@ do
 		return CACHE ~= nil and fileSize(CACHE .. e.pc.dff.f) == e.pc.dff.s and fileSize(CACHE .. e.pc.txd.f) == e.pc.txd.s
 	end
 
-	-- Перенести скачанное из одной папки в другую (появился ModLoader - скины переезжают туда)
-	function Skins.moveFiles(from, to)
-		local handle, name = findFirstFile(from .. "*.*")
-		while handle and name do
-			if name:match("^%d+_%d+%.dff$") or name:match("^%d+_%d+%.txd$") then
-				os.remove(to .. name)
-				os.rename(from .. name, to .. name)
-			end
-			name = findNextFile(handle)
-		end
-		if handle then
-			findClose(handle)
-		end
-	end
-
 	function Skins.pickStore()
-		if doesDirectoryExist(Skins.MODLOADER) then
-			createDirectory(Skins.MODLOADER_CACHE)
-			if doesDirectoryExist(Skins.SCRIPT_CACHE) then
-				Skins.moveFiles(Skins.SCRIPT_CACHE, Skins.MODLOADER_CACHE)
-			end
-			CACHE = Skins.MODLOADER_CACHE
-		elseif cfg.skins_script_dir == 1 then
-			createDirectory(Skins.SCRIPT_CACHE)
-			CACHE = Skins.SCRIPT_CACHE
-		else
-			CACHE = nil
+		CACHE = doesDirectoryExist(Skins.MODLOADER) and Skins.MODLOADER_CACHE or nil
+		if CACHE then
+			createDirectory(CACHE)
 		end
-	end
-
-	function Skins.storeText()
-		if CACHE == Skins.MODLOADER_CACHE then
-			return "Папка: modloader\\sfrp-skins"
-		elseif CACHE then
-			return "ModLoader не найден - скины в папке скрипта (moonloader\\resource\\sfrp\\skins)"
-		end
-		return "ModLoader не найден - скины не скачиваются"
 	end
 
 	function Skins.hasModloader()
-		return CACHE == Skins.MODLOADER_CACHE
-	end
-
-	function Skins.setScriptDir(on)
-		setConfig("skins_script_dir", on and 1 or 0)
-		Skins.pickStore()
-		Skins.recountLater = true
+		return doesDirectoryExist(Skins.MODLOADER)
 	end
 
 	local function readPtr(address)
@@ -1835,6 +1795,14 @@ do
 		end
 	end
 
+	-- Один раз за запуск: без ModLoader скины и маппинг не скачиваются
+	function Skins.notifyModloader()
+		if not Skins.modloaderNotified then
+			Skins.modloaderNotified = true
+			chat("Скины и маппинг игроков не скачиваются: в папке игры нет " .. hl("ModLoader") .. ". Установите его и перезапустите игру.")
+		end
+	end
+
 	function Skins.reset()
 		assigned = {}
 		queue = {}
@@ -1850,49 +1818,17 @@ do
 		Skins.dialogOpen = true
 	end
 
-	function Skins.askStore()
-		Skins.storeAsked = true
-		local text = "{FFFFFF}Для загружаемых скинов игроков нужен {68A8BA}ModLoader{FFFFFF}:\nскины скачиваются в папку {68A8BA}modloader\\sfrp-skins{FFFFFF}. У вас ModLoader не найден.\n\n"
-			.. "Установите ModLoader в папку игры и перезапустите её - или храните скины\nв папке скрипта (moonloader\\resource\\sfrp\\skins), это тоже работает.\n\n"
-			.. "Все скины одним архивом: {68A8BA}" .. DOWNLOAD_SITE .. "/skins/all.zip{FFFFFF} (распакуйте в папку modloader).\nПоменять выбор можно в {68A8BA}/sfrp{FFFFFF} -> Скины игроков."
-		sampShowDialog(Skins.STORE_DIALOG_ID, "{68A8BA}Скины игроков", text, "Папка скрипта", "Не качать", 0)
-		Skins.storeDialogOpen = true
-	end
-
 	function Skins.process(now)
 		if Skins.pendingManifest then
 			local path = Skins.pendingManifest
 			Skins.pendingManifest = nil
 			readManifest(path)
 		end
-		if Skins.recountLater then
-			Skins.recountLater = false
-			recount()
-			if cfg.skins_mode == SKINS_ALL then
-				Skins.downloadAll()
-			end
-			report()
-		end
 		if not has(F_SKINS) then
 			return
 		end
-		if Skins.storeDialogOpen then
-			local result, button = sampHasDialogRespond(Skins.STORE_DIALOG_ID)
-			if result then
-				Skins.storeDialogOpen = false
-				if button == 1 then
-					Skins.setScriptDir(true)
-					chat("Скины игроков будут храниться в папке скрипта. Поменять: " .. hl("/sfrp") .. ".")
-				else
-					chat("Скины игроков не скачиваются: нужен ModLoader. Поменять: " .. hl("/sfrp") .. " -> Скины игроков.")
-				end
-			end
-			return
-		end
-		if not CACHE and cfg.skins_mode ~= SKINS_OFF and not Skins.storeAsked and Skins.total > 0
-			and not sampIsDialogActive() and not sampIsChatInputActive() then
-			Skins.askStore()
-			return
+		if not CACHE and cfg.skins_mode ~= SKINS_OFF and Skins.total > 0 then
+			Skins.notifyModloader()
 		end
 		if Skins.dialogOpen then
 			local result, button = sampHasDialogRespond(DIALOG_ID)
@@ -1999,6 +1935,334 @@ do
 
 	function Skins.forget(playerId)
 		assigned[playerId] = nil
+	end
+end
+
+------------------------------------------------------------------------------------------
+-- Загружаемый маппинг (php-api docs/guides/mappings.md): паки DFF/TXD с dl.sf-rp.com/mappings
+-- заменяют стандартные модели. Загружает их ModLoader: включённый пак лежит в
+-- modloader\sfrp-maps\{пак}_{версия}, выключенный - в moonloader\resource\sfrp\maps (туда же
+-- качаются недокачанные файлы, чтобы ModLoader их не увидел).
+-- Поля Skins.maps, а не локальные: у главной функции файла не больше 200 локальных (LuaJIT)
+------------------------------------------------------------------------------------------
+
+Skins.maps = {
+	FEATURE = 32,
+	ID_MANIFEST = 1009,         -- s->c: u32 номер манифеста
+	OFF = 0, ON = 1, ASK = 2,   -- cfg.maps_mode
+	version = 0,
+	list = {},                  -- паки из манифеста
+	disabled = {},              -- [номер пака] = true - выключен игроком
+	queue = {},                 -- что скачать: { url, tmp, size }
+	restart = false             -- набор включённых паков менялся: показать "перезапустите игру"
+}
+
+do
+	local maps = Skins.maps
+	local URL = "https://" .. DOWNLOAD_SITE .. "/mappings/"
+	local ON_DIR = Skins.MODLOADER .. "sfrp-maps\\"
+	local OFF_DIR = getWorkingDirectory() .. "\\resource\\sfrp\\maps\\"
+	local DISABLED_PATH = getWorkingDirectory() .. "\\config\\sfrp-maps.txt"
+	local DIALOG_ID = 32543
+	local DOWNLOAD_TIMEOUT = 120.0
+	local active                -- { started } - качается файл
+	local pending               -- скачанный манифест
+	local prompted, dialogOpen = false, false
+	local disabledLoaded = false
+
+	local function fileSize(path)
+		local f = io.open(path, "rb")
+		if not f then
+			return -1
+		end
+		local size = f:seek("end")
+		f:close()
+		return size
+	end
+
+	local function makeDirs(path)
+		local at = path:find("\\", 4, true)
+		while at do
+			local dir = path:sub(1, at - 1)
+			if not doesDirectoryExist(dir) then
+				createDirectory(dir)
+			end
+			at = path:find("\\", at + 1, true)
+		end
+	end
+
+	local function move(from, to)
+		makeDirs(to)
+		os.remove(to)
+		return os.rename(from, to)
+	end
+
+	local function names(dir)
+		local out = {}
+		local handle, name = findFirstFile(dir .. "*")
+		while handle and name do
+			if name ~= "." and name ~= ".." then
+				out[#out + 1] = name
+			end
+			name = findNextFile(handle)
+		end
+		if handle then
+			findClose(handle)
+		end
+		return out
+	end
+
+	local function key(e)
+		return e.id .. "_" .. e.rev
+	end
+
+	-- Прежние версии и снятые паки. Чужие папки (не {число}_{число}) не трогаем
+	local function clean(root)
+		local keep = {}
+		for _, e in ipairs(maps.list) do
+			keep[key(e)] = true
+		end
+		for _, dir in ipairs(names(root)) do
+			if dir:match("^%d+_%d+$") and not keep[dir] then
+				for _, name in ipairs(names(root .. dir .. "\\")) do
+					os.remove(root .. dir .. "\\" .. name)
+				end
+				ffi.C.RemoveDirectoryA(root .. dir)
+				if root == ON_DIR then
+					maps.restart = true
+				end
+			end
+		end
+	end
+
+	-- Разложить файлы по папкам: включённые - в modloader, выключенные - из него; чего нет - скачать.
+	-- Можно звать сколько угодно раз: занятый файл переложит следующий вызов
+	local function sync()
+		maps.queue = {}
+		if not Skins.hasModloader() then
+			return
+		end
+		-- Паки в манифесте по старшинству: один файл в нескольких включённых - в modloader кладётся только
+		-- из последнего (два одноимённых файла ModLoader выбрал бы сам, наугад)
+		local claimed = {}
+		for i = #maps.list, 1, -1 do
+			local e = maps.list[i]
+			local enabled = cfg.maps_mode == maps.ON and not maps.disabled[e.id]
+			e.have = 0
+			for _, f in ipairs(e.pc) do
+				local file = f.f:match("/(.+)$"):lower()
+				local on = enabled and not claimed[file]
+				if enabled then
+					claimed[file] = true
+				end
+				local name = key(e) .. "\\" .. file
+				local onPath, offPath = ON_DIR .. name, OFF_DIR .. name
+				local inOn, inOff = fileSize(onPath) == f.s, fileSize(offPath) == f.s
+				if inOn or inOff then
+					e.have = e.have + 1
+				end
+				if on and not inOn then
+					if inOff then
+						maps.restart = move(offPath, onPath) and true or maps.restart
+					else
+						maps.queue[#maps.queue + 1] = { url = URL .. f.f, tmp = offPath .. ".part", size = f.s }
+					end
+				elseif not on and fileSize(onPath) >= 0 then
+					maps.restart = move(onPath, offPath) and true or maps.restart
+				end
+			end
+		end
+	end
+
+	local function loadDisabled()
+		disabledLoaded = true
+		local f = io.open(DISABLED_PATH, "r")
+		if f then
+			for id in f:read("*a"):gmatch("%d+") do
+				maps.disabled[tonumber(id)] = true
+			end
+			f:close()
+		end
+	end
+
+	function maps.setEnabled(id, on)
+		maps.disabled[id] = not on or nil
+		local f = io.open(DISABLED_PATH, "w")
+		if f then
+			for pack in pairs(maps.disabled) do
+				f:write(pack, "\n")
+			end
+			f:close()
+		end
+		sync()
+	end
+
+	-- Удалить скачанные файлы всех паков (и недокачанные). Скачается снова то, что включено
+	function maps.wipe()
+		for _, root in ipairs({ ON_DIR, OFF_DIR }) do
+			for _, dir in ipairs(names(root)) do
+				if dir:match("^%d+_%d+$") then
+					for _, name in ipairs(names(root .. dir .. "\\")) do
+						os.remove(root .. dir .. "\\" .. name)
+					end
+					ffi.C.RemoveDirectoryA(root .. dir)
+				end
+			end
+		end
+		maps.restart = true
+		sync()
+	end
+
+	function maps.setMode(mode)
+		setConfig("maps_mode", mode)
+		sync()
+	end
+
+	-- Файл манифеста: "{версия}/{имя}.dff|txd". Имя - только такое, какое бывает у моделей GTA
+	local function validFile(f)
+		return type(f) == "table" and type(f.f) == "string" and type(f.s) == "number"
+			and (f.f:match("^%d+/[%w_%-%(%)%+]+%.dff$") or f.f:match("^%d+/[%w_%-%(%)%+]+%.txd$")) ~= nil
+	end
+	assert(validFile({ f = "12/kb_planter+bush.dff", s = 1 }) and not validFile({ f = "12/../x.dff", s = 1 })
+		and not validFile({ f = "12/x.asi", s = 1 }))
+
+	local function readManifest(path)
+		local text = readFile(path)
+		os.remove(path)
+		local ok, data = pcall(decodeJson, text or "")
+		if not ok or type(data) ~= "table" or type(data.packs) ~= "table" then
+			log("maps: bad manifest")
+			return
+		end
+		maps.list = {}
+		for _, e in ipairs(data.packs) do
+			local valid = type(e) == "table" and tonumber(e.id) and tonumber(e.rev) and type(e.pc) == "table"
+			local bytes = 0
+			for _, f in ipairs(valid and e.pc or {}) do
+				valid = valid and validFile(f)
+				bytes = bytes + (valid and f.s or 0)
+			end
+			if valid then
+				-- title и owner - UTF-8, как и ждёт ImGui; чисел с дробной частью в ключах не нужно
+				maps.list[#maps.list + 1] = { id = math.floor(e.id), rev = math.floor(e.rev), title = tostring(e.title or ""),
+					owner = tostring(e.owner or ""), pc = e.pc, bytes = bytes, have = 0 }
+			end
+		end
+		maps.version = tonumber(data.v) or maps.version
+		if Skins.hasModloader() then
+			clean(ON_DIR)
+			clean(OFF_DIR)
+		end
+		sync()
+	end
+
+	function maps.onManifest(bs)
+		if raknetBitStreamReadInt32(bs) == maps.version then
+			sync()
+			return
+		end
+		local path = os.getenv("TEMP") .. "\\sfrp-maps.json"
+		os.remove(path)
+		downloadUrlToFile(URL .. "manifest.json?v=" .. maps.version .. "&t=" .. os.time(), path, function(_, status)
+			if status == dlstatus.STATUS_ENDDOWNLOADDATA then
+				pending = path
+			end
+		end)
+	end
+
+	local function startDownload(now)
+		local job = table.remove(maps.queue, 1)
+		local mine = { started = now }
+		active = mine
+		makeDirs(job.tmp)
+		os.remove(job.tmp)
+		downloadUrlToFile(job.url, job.tmp, function(_, status)
+			-- ENDDOWNLOADDATA бывает раньше, чем файл дописан: окончательно - только на STATUSEX_ENDDOWNLOAD
+			local final = status == dlstatus.STATUSEX_ENDDOWNLOAD
+			if not final and (status ~= dlstatus.STATUS_ENDDOWNLOADDATA or fileSize(job.tmp) ~= job.size) then
+				return
+			end
+			if active ~= mine then
+				return
+			end
+			if fileSize(job.tmp) == job.size then
+				local off = job.tmp:gsub("%.part$", "")
+				move(job.tmp, off)
+				mine.done = true        -- в modloader переложит sync() в основном потоке
+			else
+				os.remove(job.tmp)
+				log("map %s: download failed", job.url)
+				maps.retryAt = os.clock() + 15      -- не скачалось - попробуем ещё раз
+			end
+			if active == mine then
+				active = nil
+				maps.finished = maps.finished or mine.done
+			end
+		end)
+	end
+
+	function maps.downloading()
+		return active ~= nil or #maps.queue > 0
+	end
+
+	function maps.reset()
+		prompted = false
+	end
+
+	function maps.process(now)
+		if not disabledLoaded then
+			loadDisabled()
+		end
+		if pending then
+			local path = pending
+			pending = nil
+			readManifest(path)
+		end
+		if not has(maps.FEATURE) or #maps.list == 0 then
+			return
+		end
+		if not Skins.hasModloader() then
+			if cfg.maps_mode ~= maps.OFF then
+				Skins.notifyModloader()
+			end
+			return
+		end
+		if dialogOpen then
+			local result, button = sampHasDialogRespond(DIALOG_ID)
+			if result then
+				dialogOpen = false
+				maps.setMode(button == 1 and maps.ON or maps.OFF)
+				chat(button == 1 and "Маппинг игроков скачивается. Отдельные паки: " .. hl("/sfrp") .. " -> Маппинг игроков."
+					or "Маппинг игроков выключен. Включить: " .. hl("/sfrp") .. " -> Маппинг игроков.")
+			end
+		elseif cfg.maps_mode == maps.ASK and not prompted and not sampIsDialogActive() and not sampIsChatInputActive() then
+			prompted, dialogOpen = true, true
+			local bytes = 0
+			for _, e in ipairs(maps.list) do
+				bytes = bytes + e.bytes
+			end
+			sampShowDialog(DIALOG_ID, "{68A8BA}Маппинг игроков", string.format("{FFFFFF}На сервере есть маппинг игроков: замена моделей и текстур карты.\nПаков: {68A8BA}%d{FFFFFF}, всего {68A8BA}%.1f МБ{FFFFFF}. Скачать и показывать?\n\nОтдельные паки включаются и выключаются в {68A8BA}/sfrp{FFFFFF} -> Маппинг игроков.",
+				#maps.list, bytes / 1048576), "Скачать", "Нет", 0)
+		end
+
+		if active and now - active.started > DOWNLOAD_TIMEOUT then
+			active = nil
+			maps.retryAt = os.clock() + 15
+		end
+		if maps.retryAt and os.clock() >= maps.retryAt and not active and #maps.queue == 0 then
+			maps.retryAt = nil
+			sync()
+		end
+		if maps.finished and not active then
+			maps.finished = false
+			sync()
+		end
+		if not active and #maps.queue > 0 then
+			startDownload(now)
+		elseif maps.wasDownloading and not active then
+			chat("Маппинг игроков скачан. Он появится после " .. hl("перезапуска игры") .. " (или сразу, если ModLoader обновит его сам).")
+		end
+		maps.wasDownloading = maps.downloading()
 	end
 end
 
@@ -2166,13 +2430,10 @@ do
 					Skins.setMode(mode)
 				end
 			end
-			imgui.TextDisabled(u8(Skins.storeText()))
-			if not Skins.hasModloader() then
-				local changed, on = checkbox("Без ModLoader хранить скины в папке скрипта", cfg.skins_script_dir == 1)
-				if changed then
-					Skins.setScriptDir(on)
-				end
-				imgui.TextDisabled(u8("Все скины архивом: " .. DOWNLOAD_SITE .. "/skins/all.zip"))
+			if Skins.hasModloader() then
+				imgui.TextDisabled(u8("Папка: modloader\\sfrp-skins"))
+			else
+				imgui.TextWrapped(u8("ModLoader не найден - скины не скачиваются. Установите его в папку игры и перезапустите её."))
 			end
 			imgui.TextDisabled(u8(string.format("Скачано %d из %d%s", Skins.have, Skins.total,
 				Skins.total > Skins.have and string.format(", осталось %.1f МБ", Skins.missingBytes / 1048576) or "")))
@@ -2183,6 +2444,42 @@ do
 			end
 			if Skins.have > 0 and imgui.Button(u8("Очистить скачанные"), imgui.ImVec2(-1, 0)) then
 				Skins.clearCache()
+			end
+		end
+
+		if has(Skins.maps.FEATURE) and imgui.CollapsingHeader(u8("Маппинг игроков")) then
+			local maps = Skins.maps
+			imgui.TextWrapped(u8("Замена моделей и текстур карты, которую игроки загрузили на сайте."))
+			if not Skins.hasModloader() then
+				imgui.TextWrapped(u8("ModLoader не найден - маппинг не скачивается. Установите его в папку игры и перезапустите её."))
+			else
+				local changed, on = checkbox("Скачивать и показывать", cfg.maps_mode == maps.ON)
+				if changed then
+					maps.setMode(on and maps.ON or maps.OFF)
+				end
+				if #maps.list == 0 then
+					imgui.TextDisabled(u8("Паков пока нет."))
+				end
+				for _, e in ipairs(maps.list) do
+					boolBuf[0] = not maps.disabled[e.id]
+					if imgui.Checkbox(e.title .. "##map" .. e.id, boolBuf) then
+						maps.setEnabled(e.id, boolBuf[0])
+					end
+					imgui.TextDisabled(u8(string.format("No. %d, ", e.id)) .. e.owner
+						.. u8(string.format(", %.1f МБ, файлов %d из %d", e.bytes / 1048576, e.have, #e.pc)))
+				end
+				if maps.downloading() then
+					imgui.TextDisabled(u8("Скачивание..."))
+				elseif maps.restart then
+					imgui.TextDisabled(u8("Изменения видны после перезапуска игры."))
+				end
+				if #maps.list > 0 and not maps.downloading() and imgui.Button(u8("Скачать заново"), imgui.ImVec2(-1, 0)) then
+					maps.wipe()
+				end
+				if #maps.list > 0 and imgui.Button(u8("Удалить скачанные и выключить"), imgui.ImVec2(-1, 0)) then
+					setConfig("maps_mode", maps.OFF)
+					maps.wipe()
+				end
 			end
 		end
 
@@ -2301,6 +2598,7 @@ local function resetSession()
 	tracers = {}
 	clearTint()
 	Skins.reset()
+	Skins.maps.reset()
 	-- Команду держим только на сервере, который подтвердил трассера: на чужом /tracers - его
 	if tracersCommand then
 		sampUnregisterChatCommand("tracers")
@@ -2351,6 +2649,9 @@ local function handlePacket(bs)
 
 	elseif id == ID_SKIN_MANIFEST and has(F_SKINS) then
 		Skins.onManifest(bs)
+
+	elseif id == Skins.maps.ID_MANIFEST and has(Skins.maps.FEATURE) then
+		Skins.maps.onManifest(bs)
 	end
 end
 
@@ -2556,6 +2857,7 @@ function main()
 			drawTyping()
 			updateTint()
 			Skins.process(now)
+			Skins.maps.process(now)
 			if tracersEnabled then
 				drawTracers()
 			end
