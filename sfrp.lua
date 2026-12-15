@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.3.0"
+local VERSION = "1.4.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -44,6 +44,8 @@ ffi.cdef[[
 	void* VirtualAlloc(void* lpAddress, size_t dwSize, unsigned long flAllocationType, unsigned long flProtect);
 	size_t VirtualQuery(const void* lpAddress, MS_MBI* lpBuffer, size_t dwLength);
 	int RemoveDirectoryA(const char* lpPathName);
+	unsigned long __stdcall GetCurrentThreadId();
+	int __stdcall CryptHashCertificate(uintptr_t, unsigned long, unsigned long, const unsigned char*, unsigned long, unsigned char*, unsigned long*);
 
 	typedef struct { float x, y, z; } MS_V3;
 	typedef struct { uint16_t v[3]; uint16_t mat; } MS_TRI;
@@ -74,7 +76,7 @@ local F_SKINS = 16                  -- загружаемые скины (пакеты 1006-1008)
 
 -- Без MoonAdditions тонировку не заявляем: сервер покажет игроку окно "как установить"
 local function features()
-	return F_TYPING + F_TRACERS + F_HANDLING + (mad and F_TINT or 0) + F_SKINS + 32 -- 32 - маппинг (Skins.maps.FEATURE)
+	return F_TYPING + F_TRACERS + F_HANDLING + (mad and F_TINT or 0) + F_SKINS + 64 + 32 -- 32 - маппинг (Skins.maps.FEATURE)
 end
 
 -- "1.2.3" -> 1002003
@@ -155,6 +157,7 @@ local CONFIG = {
 	join_info = { 1, 0, 1 },                -- сообщение о скрипте после входа
 	check_updates = { 1, 0, 1 },
 	skins_mode = { 3, 0, 3 },              -- скины игроков: 0 - выключены, 1 - качать все, 2 - только нужные, 3 - спросить
+	vehicles_mode = { 2, 0, 3 },             -- транспорт игроков: отключается в /sfrp
 	maps_mode = { 2, 0, 2 },                -- маппинг игроков: 0 - выключен, 1 - качать и показывать, 2 - спросить
 	tracer_life = { 30, 1, 600 },           -- с
 	tracer_max = { 300, 10, 2000 },
@@ -600,7 +603,7 @@ local function getVehicle(id)
 		return 0, 0
 	end
 
-	return ptr, getCarModel(handle)
+	return ptr, getCarModel(handle), handle
 end
 
 --[[
@@ -777,6 +780,7 @@ end
 ------------------------------------------------------------------------------------------
 
 -- Вне блока - только то, что нужно остальному скрипту (у Lua не больше 200 локальных на файл)
+local Skins = { manifestVersion = 0, total = 0, have = 0, missingBytes = 0, downloading = 0, loaded = 0 }
 local tint, tinted, resetTint, updateTint, clearTint
 
 do
@@ -796,7 +800,7 @@ do
 	tinted = {}               -- [carHandle] = { level, at }
 	local overLightsCache = {}      -- [ключ геометрии] = { [RpMaterial*] = true }
 
-	local function textureName(material) -- RpMaterial*
+	function Skins.textureName(material) -- RpMaterial*
 		local tex = ffi.cast("uint32_t*", material)[0]             -- RpMaterial::texture
 		if tex == 0 then
 			return ""
@@ -810,6 +814,11 @@ do
 		+0x14 numVertices, +0x20 materials, +0x24 numMaterials, +0x2C triangles, +0x5C morphTarget
 		(+0x14 verts). Геометрия общая у всех машин модели - кэш по ней.
 	]]
+	function Skins.clearVehicleGlass(geo)
+		local g = ffi.cast("uint32_t*", geo)
+		overLightsCache[string.format("%X:%X:%X:%d", geo, g[11], g[8], g[4])] = nil
+	end
+
 	local function glassOverLights(atomic)
 		local geo = ffi.cast("uint32_t*", atomic + 0x18)[0]        -- RpAtomic::geometry
 		if geo == 0 then
@@ -836,7 +845,7 @@ do
 		local mats = ffi.cast("uint32_t*", matsPtr)
 		local isLight = {}
 		for i = 0, numMats - 1 do
-			isLight[i] = mats[i] ~= 0 and textureName(mats[i]):find("light", 1, true) ~= nil
+			isLight[i] = mats[i] ~= 0 and Skins.textureName(mats[i]):find("light", 1, true) ~= nil
 		end
 
 		local tris = ffi.cast("MS_TRI*", trisPtr)
@@ -878,7 +887,7 @@ do
 	end
 
 	local function isGlass(material, r, g, b, a)
-		return a < 255 and math.abs(r - g) < 16 and math.abs(g - b) < 16 and textureName(material) == "vehiclegeneric256"
+		return a < 255 and math.abs(r - g) < 16 and math.abs(g - b) < 16 and Skins.textureName(material) == "vehiclegeneric256"
 	end
 
 	-- Цвет стекла при тонировке level (1..4 = 25..100%): пропускает (1 - k) света
@@ -1404,7 +1413,6 @@ local ID_SKIN_STATE = 1008      -- c->s: u32 номер манифеста, u16 всего, u16 ска
 -- Режим (cfg.skins_mode): 0 - выключены, 1 - качать всё, 2 - только когда скин надет рядом, 3 - спросить
 local SKINS_OFF, SKINS_ALL, SKINS_NEEDED, SKINS_ASK = 0, 1, 2, 3
 local SKINS_MODES = { [SKINS_ASK] = "Спрашивать", [SKINS_ALL] = "Скачивать все", [SKINS_NEEDED] = "Только нужные (рядом)", [SKINS_OFF] = "Выключены" }
-local Skins = { manifestVersion = 0, total = 0, have = 0, missingBytes = 0, downloading = 0, loaded = 0 }
 
 do
 	local MANIFEST_URL = "https://" .. DOWNLOAD_SITE .. "/skins/manifest.json"
@@ -1511,19 +1519,19 @@ do
 	end
 
 	-- Удалить из кэша то, чего нет в манифесте (старые ревизии и удалённые скины)
-	local function cleanCache()
+	local function cleanCache(directory, entries)
 		local keep = {}
-		for _, e in pairs(manifest) do
+		for _, e in pairs(entries) do
 			keep[e.pc.dff.f:lower()] = true
 			keep[e.pc.txd.f:lower()] = true
 		end
-		if not CACHE then
+		if not directory then
 			return
 		end
-		local handle, name = findFirstFile(CACHE .. "*.*")
+		local handle, name = findFirstFile(directory .. "*.*")
 		while handle and name do
 			if name:match("^%d+_%d+%.%a+$") and not keep[name:lower()] then
-				os.remove(CACHE .. name)
+				os.remove(directory .. name)
 			end
 			name = findNextFile(handle)
 		end
@@ -1613,7 +1621,7 @@ do
 		end
 		Skins.manifestVersion = tonumber(data.v) or Skins.manifestVersion
 		Skins.pickStore()
-		cleanCache()
+		cleanCache(CACHE, manifest)
 		recount()
 		if cfg.skins_mode == SKINS_ALL then
 			Skins.downloadAll()
@@ -1932,6 +1940,1114 @@ do
 		recount()
 		report()
 	end
+
+
+	-- Транспорт: меняем геометрию и крепления только в клампе машины.
+	-- Анимация, повреждения, подвеска и общая модель остаются у GTA.
+	Skins.vehicles = {}
+	local function initVehicles()
+		local V = Skins.vehicles
+		local dir = getWorkingDirectory() .. "\\resource\\sfrp\\vehicles\\"
+		local url = "https://" .. DOWNLOAD_SITE .. "/vehicles/"
+		local wanted, entries, applied, pending, retry = {}, {}, {}, {}, {}
+		local version, loaded, refresh, serial = 0, 0, 0, 0
+		local mainThread
+		local bulk, prompted, dialogOpen = false, false, false
+		local dialog = 32544
+		V.list = {}
+		local okCrypt, crypt = pcall(ffi.load, "crypt32")
+		local supported = okCrypt and ffi.abi("32bit") and isMemoryOk(0x401000, 4)
+			and (readPtr(0x401000) == 0x53EC8B55 or readPtr(0x401000) == 0x16197BE9) and isMemoryOk(0xB4E688, 28)
+			and type(sampGetCarHandleBySampVehicleId) == "function" and type(getCarPointer) == "function"
+			and type(downloadUrlToFile) == "function" and type(decodeJson) == "function"
+		local function valid(path, file)
+			local f = io.open(path, "rb")
+			if not f then return end
+			local bytes = f:read(file.s + 1)
+			f:close()
+			if not bytes or #bytes ~= file.s then return end
+			local digest, size = ffi.new("unsigned char[16]"), ffi.new("unsigned long[1]", 16)
+			if crypt.CryptHashCertificate(0, 0x8003, 0, bytes, #bytes, digest, size) == 0 or size[0] ~= 16 then return end
+			local hash = {}
+			for i = 0, 15 do hash[i + 1] = string.format("%02x", digest[i]) end
+			if table.concat(hash) == file.h then return bytes end
+		end
+
+		-- Только формат нашего DffWriter/TxdFile. Проверяем границы и счётчики
+		-- до RenderWare, передаём в поток именно проверенную копию из памяти.
+		local function checkFile(bytes, kind)
+			local p = ffi.cast("const uint8_t*", bytes)
+			local function u32(i)
+				assert(i >= 0 and i+4 <= #bytes)
+				return tonumber(ffi.cast("const uint32_t*", p+i)[0])
+			end
+			local function chunk(i, tag, limit)
+				assert(u32(i) == tag and u32(i+8) == 0x1803FFFF)
+				local last = i+12+u32(i+4)
+				assert(last <= limit)
+				return last
+			end
+			assert(chunk(0, kind, #bytes) == #bytes)
+			local pos = chunk(12, 1, #bytes)
+			local count = u32(24)
+			if kind == 0x16 then
+				count = count - 0x20000
+				assert(pos == 28 and count >= 1 and count <= 32)
+				for i = 1, count do
+					local last = chunk(pos, 0x15, #bytes)
+					local stop = chunk(pos+12, 1, last)
+					local t = pos+24
+					assert(t+88 <= stop and u32(t) == 9 and (u32(t+76) == 0x31545844 or u32(t+76) == 0x33545844))
+					local w, h = u32(t+80)%65536, math.floor(u32(t+80)/65536)
+					local levels, at = p[t+85], t+88
+					assert(w >= 1 and w <= 1024 and h >= 1 and h <= 1024 and levels >= 1 and levels <= 10)
+					for level = 1, levels do
+						local n = math.ceil(w/4)*math.ceil(h/4)*(p[t+79] == 49 and 8 or 16)
+						assert(u32(at) == n)
+						at, w, h = at+4+n, math.max(1,w/2), math.max(1,h/2)
+					end
+					assert(at == stop and chunk(stop, 3, last) == last)
+					pos = last
+				end
+			else
+				assert(pos == 36 and count >= 1 and count <= 64 and u32(28) == 0 and u32(32) == 0)
+				local frames, size = u32(pos+24), u32(pos+16)
+				assert(frames >= 1 and frames <= 256 and size == 4+56*frames)
+				local last = chunk(pos, 14, #bytes)
+				pos = chunk(pos+12, 1, last)
+				for i = 1, frames do
+					assert(i == 1 and u32(112) == 0xFFFFFFFF or i > 1 and u32(112+(i-1)*56) < i-1)
+					assert(u32(pos+4) <= 35)
+					pos = chunk(pos, 3, last)
+				end
+				assert(pos == last and u32(pos+24) == count)
+				last = chunk(pos, 26, #bytes)
+				pos = chunk(pos+12, 1, last)
+				local tris, verts = 0, 0
+				for i = 1, count do
+					local stop = chunk(pos, 15, last)
+					local st = chunk(pos+12, 1, stop)
+					local fmt, nt, nv = u32(pos+24), u32(pos+28), u32(pos+32)
+					local uv = math.floor(fmt/65536)
+					assert((uv == 1 or uv == 2) and bit.band(fmt,0xFF12) == 0x12 and u32(pos+36) == 1)
+					tris, verts = tris+nt, verts+nv
+					assert(nt > 0 and tris <= 40000 and nv >= 3 and nv <= 65535 and verts <= 80000)
+					assert(st == pos+64+nt*8+nv*(24+8*uv+bit.band(fmt,8)/2))
+					local mats = u32(st+24)
+					assert(mats > 0 and mats <= 64)
+					local ext = chunk(st, 8, stop)
+					assert(chunk(ext, 3, stop) == stop and chunk(ext+12, 0x50E, stop) == stop)
+					local meshes, at = u32(ext+28), ext+36
+					assert(u32(ext+24) == 0 and meshes >= 1 and meshes <= mats and u32(ext+32) == nt*3)
+					local indices = 0
+					for j = 1, meshes do
+						local n = u32(at)
+						assert(n > 0 and n%3 == 0 and u32(at+4) < mats and at+8+n*4 <= stop)
+						at, indices = at+8, indices+n
+						for k = 1, n do
+							assert(u32(at) < nv)
+							at = at+4
+						end
+					end
+					assert(indices == nt*3 and at == stop)
+					pos = stop
+				end
+				assert(pos == last)
+				for i = 1, count do
+					-- Atomic: Struct(кадр, геометрия, флаги) и расширение - пустое или флаг MatFX.
+					local last = chunk(pos, 20, #bytes)
+					assert(chunk(pos+12, 1, last) == pos+40 and u32(pos+24) < frames and u32(pos+28) < count)
+					local ext = pos+40
+					assert(chunk(ext, 3, last) == last)
+					if ext+12 < last then assert(chunk(ext+12, 0x120, last) == last and u32(ext+16) == 4 and u32(ext+24) <= 1) end
+					pos = last
+				end
+			end
+			assert(chunk(pos, 3, #bytes) == #bytes)
+			return count
+		end
+
+		local setTexture = ffi.cast("void*(__cdecl*)(void*, void*)", 0x74DBC0)
+		local all = ffi.cast("void*(__cdecl*)(void*, void*, void*)", 0x749B70)
+		local node = ffi.cast("const char*(__cdecl*)(void*)", 0x72FB30)
+		local flags = ffi.cast("short(__cdecl*)(void*)", 0x732370)
+		local clone = ffi.cast("void*(__cdecl*)(void*)", 0x749E60)
+		local destroy = ffi.cast("int(__cdecl*)(void*)", 0x749DC0)
+		local setGeo = ffi.cast("void*(__cdecl*)(void*, void*, unsigned int)", 0x749D40)
+		local dropClump = ffi.cast("int(__cdecl*)(void*)", 0x74A310)
+		local openMemory = ffi.cast("void*(__cdecl*)(int, int, const void*)", 0x7ECEF0)
+		local readDict = ffi.cast("void*(__cdecl*)(void*)", 0x804C30)
+		local dropDict = ffi.cast("int(__cdecl*)(void*)", 0x7F36A0)
+		local getDict = ffi.cast("void*(__cdecl*)()", 0x7F3A90)
+		local setDict = ffi.cast("void*(__cdecl*)(void*)", 0x7F3A70)
+		local textures = ffi.cast("void*(__cdecl*)(void*, void*, void*)", 0x7F3730)
+		local unlinkTexture = ffi.cast("void*(__cdecl*)(void*)", 0x7F39C0)
+		local dropTexture = ffi.cast("int(__cdecl*)(void*)", 0x7F3820)
+		local common = ffi.cast("void(__cdecl*)()", 0x4C75A0)
+		local stopCommon = ffi.cast("void(__cdecl*)()", 0x4C75C0)
+		local function addr(p) return tonumber(ffi.cast("uintptr_t", p)) end
+		local function ptr(n) return ffi.cast("void*", n) end
+		local function geometry(n) return readPtr(n + 0x18) end
+		local collecting
+		local collect = ffi.cast("void*(__cdecl*)(void*, void*)", function(a)
+			collecting[#collecting + 1] = addr(a)
+			return a
+		end)
+		local function atomics(clump)
+			collecting = {}
+			if all(ptr(clump), collect, nil) == nil then return {} end
+			return collecting
+		end
+		jit.off(atomics, true)
+
+		local function readChunk(bytes, tag, reader, mem)
+			mem = mem or ffi.new("uintptr_t[2]", addr(bytes), #bytes)
+			local stream = openMemory(3, 1, mem)
+			if stream == nil then return end
+			local obj
+			if RwStreamFindChunk(stream, tag, nil, nil) ~= 0 then obj = reader(stream) end
+			local closed = RwStreamClose(stream, nil) ~= 0 and #bytes == mem[1]
+			return obj, closed
+		end
+
+		local function loadSource(dff, txd)
+			local ok, count = pcall(checkFile, dff, 16)
+			local validTxd, ntex = pcall(checkFile, txd, 22)
+			if not ok or not validTxd or readPtr(0xB4E688) == 0 or readPtr(0xB4E68C) == 0
+				or readPtr(0xB4E690) == 0 or readPtr(0xB4E6A0) ~= 0 then return end
+			local dffMemory = ffi.new("uintptr_t[2]", addr(dff), #dff)
+			local dict, closed = readChunk(txd, 22, readDict)
+			if dict == nil then return end
+			local prev, source = getDict()
+			collecting = {}
+			local good = textures(dict, collect, nil) ~= nil and #collecting == ntex and closed
+			if good and setDict(dict) ~= nil and getDict() == dict then
+				common()
+				source, good = readChunk(dff, 16, RpClumpStreamRead, dffMemory)
+				stopCommon()
+			end
+			setDict(prev)
+			-- Отлетевшая дверь держит геометрию и текстуры после удаления машины.
+			-- Отвязываем их от временного словаря до освобождения его списка.
+			collecting = {}
+			if textures(dict, collect, nil) == nil then good = false end
+			for _, tex in ipairs(collecting) do
+				-- Только собственный словарь. Сохраняем винил из TXD, но не даём
+				-- SetEditableMaterials заменить его покрасочной работой базовой машины.
+				if memory.getuint8(tex+0x10) == 35 then memory.setuint8(tex+0x10, 114) end
+				if unlinkTexture(ptr(tex)) == nil or dropTexture(ptr(tex)) == 0 then good = false end
+			end
+			if getDict() ~= prev or dropDict(dict) == 0 then good = false end
+			if source == nil then return end
+			if not good or #atomics(addr(source)) ~= count then dropClump(source); return end
+			return source
+		end
+		jit.off(loadSource, true)
+
+		local updateFrame = ffi.cast("void*(__cdecl*)(void*)", 0x7F0910) -- RwFrameUpdateObjects
+		local updateMatrix = ffi.cast("void*(__cdecl*)(void*)", 0x7F18A0)
+		local transformGeo = ffi.cast("void*(__cdecl*)(void*, const void*)", 0x74BFE0)
+		local function modelling(f) return ffi.cast("float*", f + 0x10) end
+
+		local function frameName(frame)
+			if frame == 0 then return "" end
+			local p = node(ptr(frame))
+			if p == nil then return "" end
+			return ffi.string(p, 24):match("^[^%z]*"):lower()
+		end
+
+		-- RwMatrix: по три координаты в строке, четвёртое слово занято флагами/выравниванием.
+		local function matrix(m)
+			local a = ffi.new("float[16]")
+			if m then ffi.copy(a, m, 64) else a[0], a[5], a[10] = 1, 1, 1 end
+			a[3] = 0
+			return a
+		end
+
+		local function mul(a, b)
+			local m = matrix()
+			for i = 0, 12, 4 do
+				for j = 0, 2 do
+					m[i+j] = a[i]*b[j] + a[i+1]*b[4+j] + a[i+2]*b[8+j] + (i == 12 and b[12+j] or 0)
+				end
+			end
+			return m
+		end
+
+		local function determinant(m)
+			for i = 0, 14 do
+				if i % 4 ~= 3 and not (math.abs(m[i]) <= 100) then return 0 end
+			end
+			return m[0]*(m[5]*m[10]-m[6]*m[9]) + m[1]*(m[6]*m[8]-m[4]*m[10]) + m[2]*(m[4]*m[9]-m[5]*m[8])
+		end
+
+		local function relative(world, parent)
+			local det = determinant(parent)
+			if math.abs(det) <= 1e-6 then return end
+			local inv = matrix()
+			for i = 0, 2 do
+				local a, b = (i+1)%3*4, (i+2)%3*4
+				for j = 0, 2 do
+					local x, y = (j+1)%3, (j+2)%3
+					inv[j*4+i] = (parent[a+x]*parent[b+y] - parent[a+y]*parent[b+x]) / det
+				end
+			end
+			for j = 0, 2 do
+				inv[12+j] = -parent[12]*inv[j] - parent[13]*inv[4+j] - parent[14]*inv[8+j]
+			end
+			local m = mul(world, inv)
+			if math.abs(determinant(m)) > 1e-6 then return m end
+		end
+
+		local function same(a, b)
+			for i = 0, 14 do
+				if i % 4 ~= 3 and math.abs(a[i] - b[i]) >= 1e-4 then return false end
+			end
+			return true
+		end
+
+		-- Обход ниже корня: его матрица задаёт положение машины в игровом мире.
+		local function walk(root, visit)
+			local child = readPtr(root + 0x98)
+			while child ~= 0 do
+				visit(child, root)
+				walk(child, visit)
+				child = readPtr(child + 0x9C)
+			end
+		end
+
+		local function setFrame(f, state, m)
+			local dst = modelling(f)
+			if state.animated then
+				dst[12], dst[13] = m[12], m[13]
+				if not state.wheel then dst[14] = m[14] end
+			else
+				ffi.copy(dst, m, 64)
+			end
+			return updateMatrix(dst) ~= nil and updateFrame(ptr(f)) ~= nil
+		end
+
+		local function place(s, layout, live, src, geo)
+			local root, path = s.root, {}
+			while live ~= root do
+				if live == 0 or #path >= 64 then return false end
+				path[#path+1] = live
+				live = readPtr(live + 4)
+			end
+			local target, parent = layout.world[src], matrix()
+			local onWheel = false
+			if not target then return false end
+			for i = #path, 1, -1 do
+				local f = path[i]
+				local name = frameName(f)
+				local dummy = name:match("_dummy$")
+				local wheel = not onWheel and name:match("^wheel_")
+				-- Кузов бывает родителем детали и может встретиться после неё в списке атомиков.
+				if not onWheel and name:match("^ug_") then return false end
+				local match = (dummy or name == "chassis" or name == "boat_hi") and layout.nodes[name]
+				if wheel then
+					onWheel = true
+					local axis = name:gsub("_dummy$", "")
+					match = layout.nodes[axis .. "_dummy"] or layout.nodes[axis]
+					-- Общая сетка колеса, но своя точка крепления у каждой оси.
+					if not match then return false end
+					target = layout.world[match]
+					if frameName(readPtr(src + 4)):match("^wheel_") then target = mul(modelling(src), target) end
+				end
+				if i == 1 and (not match or not dummy and not wheel) then match = src end
+				if match then
+					local saved = s.frames[f]
+					if not saved then
+						-- GTA ????? ???????? ?????? ???????? ????? ??? ??????????? ??????.
+						-- ???????? ????? ?????? ???????? ? ?????????? ?????.
+						local world = onWheel and not wheel and i == 1 and parent or layout.world[match]
+						local m = relative(world, parent)
+						if not m then return false end
+						local hinge = name:match("^door_") or name:match("^bump_") or name:match("^wing_")
+							or name == "bonnet_dummy" or name == "boot_dummy" or name == "windscreen_dummy"
+						local animated = wheel or (dummy and hinge)
+							or name:match("^moving") or name:match("^rotor") or name:match("^prop")
+						local rest = animated and matrix() or m
+						rest[12], rest[13], rest[14] = m[12], m[13], m[14]
+						saved = { name = name, parent = readPtr(f + 4), original = matrix(modelling(f)), rest = rest, animated = animated, wheel = wheel }
+						s.frames[f] = saved
+						if not setFrame(f, saved, rest) then return false end
+					end
+					-- Угол двери и высота подвески не входят в матрицу покоя.
+					parent = mul(saved.rest, parent)
+				else
+					parent = mul(modelling(f), parent)
+				end
+			end
+			-- После CollapseFramesCB обе сетки (_ok/_dam) могут висеть на одном dummy.
+			-- Преобразуем только геометрию отдельного пакета и только один раз.
+			local delta = relative(target, parent)
+			if not delta then return false end
+			if layout.baked[geo] then return same(layout.baked[geo], delta) end
+			layout.baked[geo] = delta
+			return same(delta, matrix()) or transformGeo(ptr(geo), delta) ~= nil
+		end
+
+		local function part(n)
+			local f = readPtr(n + 4)
+			local name = frameName(f)
+			local hub = f ~= 0 and frameName(readPtr(f + 4)) or ""
+			if hub:match("^wheel_") then name = hub end
+			if name == "wheel" or name:match("^wheel_") then
+				local axis = name:match("^(wheel_[lr][fmb])_dummy$") or name:match("^wheel_[lr][fmb]$")
+				if axis then return axis end
+			end
+			if name:match("^wheel_front") then return "wheel_front" end
+			if name:match("^wheel_rear") then return "wheel_rear" end
+			if name == "wheel" or name:match("^wheel_") then return "wheel" end
+			if name == "chassis_dummy" then return "chassis" end
+			if name:match("_dummy$") then
+				local suffix = bit.band(flags(ptr(n)), 2) ~= 0 and "_dam" or "_ok"
+				return (name:gsub("_dummy$", suffix))
+			end
+			return name
+		end
+
+		local function untint(id)
+			local ok, car = sampGetCarHandleBySampVehicleId(id)
+			local state = ok and tinted[car]
+			if state and mad and doesVehicleExist(car) and getCarPointer(car) == state.ptr then
+				pcall(resetTint, car, state.mats)
+				tinted[car] = nil
+			end
+		end
+
+		local function modelClump(base)
+			local info = readPtr(MODEL_INFO_PTRS + base*4)
+			if info == 0 or not isMemoryOk(info, 32) then return 0 end
+			return readPtr(info + 0x1C)
+		end
+
+		local function intact(car)
+			return isMemoryOk(car, 0x5A0, true) and memory.getfloat(car + 0x4C0, false) > 0
+				and bit.rshift(memory.getuint8(car + 0x36, false), 3) ~= 5 -- STATUS_WRECKED
+		end
+
+		local function room(bytes)
+			local used, limit = readPtr(0x8E4CB4), readPtr(0x8A5A80)
+			for _, s in pairs(applied) do bytes = bytes + s.bytes end
+			return bytes <= 48*1024*1024 and limit >= used + 8*1024*1024
+		end
+
+		-- Считаем записи gRestoreEntries для всего экземпляра, включая детали GTA,
+		-- копии колёс и обе стадии повреждения. Оставляем запас до 256.
+		local function cost(geo, custom, plates)
+			if geo == 0 or readPtr(geo+0x18) ~= 1 or readPtr(geo+0x5C) == 0 then return 256 end
+			local mats, count = readPtr(geo + 0x20), readPtr(geo + 0x24)
+			if mats == 0 or count == 0 or count > 64 then return 256 end
+			local total = 0
+			for i = 0, count-1 do
+				local mat = readPtr(mats + i*4)
+				-- specular у материалов кузова занят флагами блеска CustomCarEnvMap: это норма.
+				if mat == 0 then return 256 end
+				local name = Skins.textureName(mat)
+				local rgba = readPtr(mat+4)
+				local rgb = bit.band(rgba, 0xFFFFFF)
+				if rgba < 0xFF000000 then total = total + 1 end
+				if name == "vehiclelights128" or readPtr(mat) == readPtr(0xB4E68C) then total = total + 3
+				elseif rgb == 0x00FF3C or rgb == 0xAF00FF or rgb == 0xFFFF00 or rgb == 0xFF00FF then total = total + 1 end
+				if name:match("^#") or name:match("^remap") then total = total + 1 end
+				if custom and name == "careplate" then return 256 end
+				if custom and name == "carplate" then plates[#plates+1] = mat end
+			end
+			return total
+		end
+
+		-- RpMaterial хранит байты RGBA. Только маркеры, без изменения альфы,
+		-- стёкол, обивки и vehiclelights128 (их переключает сама GTA).
+		local channels = { [0x00FF3C] = 0, [0xAF00FF] = 1, [0xFFFF00] = 2, [0xFF00FF] = 3 }
+		local function repaint(s)
+			local colors = readPtr(s.car + 0x434)
+			if colors == s.colors then return end
+			for mat, marker in pairs(s.paint) do
+				local index = bit.band(bit.rshift(colors, channels[marker]*8), 255)
+				-- В GTA 128 цветов. Расширенные индексы обрабатывает сам SA-MP
+				-- через SetEditableMaterials, не читаем за границей carcols.
+				local rgb = index < 128 and bit.band(readPtr(0xB4E480 + index*4), 0xFFFFFF) or marker
+				memory.setuint32(mat + 4, math.floor(readPtr(mat + 4)/0x1000000)*0x1000000 + rgb)
+			end
+			s.colors = colors
+		end
+
+		local callbacks = ffi.cast("void(__thiscall*)(void*)", 0x4C7B10)
+		local pipelines = ffi.cast("void(__thiscall*)(void*)", 0x4C8900)
+		local function prepare(s)
+			local info = readPtr(MODEL_INFO_PTRS + s.base*4)
+			if not isMemoryOk(info, 0x308) then return false end
+			-- Частная копия CVehicleModelInfo. COL и handling заимствованы, в пул
+			-- GTA не записываем. SetClump целиком менял бы также extras и тюнинг.
+			s.info = ffi.new("uint32_t[?]", 0x308/4)
+			ffi.copy(s.info, ptr(info), 0x308)
+			s.info[7] = addr(s.source)
+			for _, n in ipairs(atomics(addr(s.source))) do
+				local g = geometry(n)
+				if cost(g, true, {}) > 192 or readPtr(n+4) == 0 then return false end
+				local fmt = bit.bor(readPtr(g+8), 0x60) -- LIGHT | MODULATEMATERIALCOLOR
+				-- Белый prelight на всём кузове добавляет свет поверх краски.
+				-- Сохраняем реальные градиенты и вершинную прозрачность.
+				local prelit = readPtr(g+0x30)
+				if bit.band(fmt, 8) ~= 0 and prelit ~= 0 then
+					local values, white = ffi.cast("const uint32_t*", prelit), true
+					for i = 0, readPtr(g+0x14)-1 do
+						if values[i] ~= 0xFFFFFFFF then white = false; break end
+					end
+					if white then fmt = bit.band(fmt, bit.bnot(8)) end
+				end
+				memory.setuint32(g+8, fmt)
+				local mats = readPtr(g+0x20)
+				for i = 0, readPtr(g+0x24)-1 do
+					local mat = readPtr(mats+i*4)
+					local rgb = bit.band(readPtr(mat+4), 0xFFFFFF)
+					if channels[rgb] and readPtr(mat) ~= readPtr(0xB4E68C) and Skins.textureName(mat) ~= "vehiclelights128" then
+						s.paint[mat] = rgb
+					end
+				end
+			end
+			callbacks(s.info)
+			pipelines(s.info)
+			repaint(s)
+			return true
+		end
+
+		local function hide(n)
+			local f = memory.getuint8(n+2)
+			if bit.band(f, 4) ~= 0 then memory.setuint8(n+2, f-4) end
+		end
+
+		local function unchanged(s)
+			local list = atomics(s.clump)
+			if #list ~= s.count then return false end
+			for _, n in ipairs(list) do
+				local old = s.live[n]
+				if not old or old.geo ~= geometry(n) or old.frame ~= readPtr(n+4)
+					or bit.band(flags(ptr(n)), 0x803) ~= old.flags then return false end
+				if old.hidden then hide(n) end
+			end
+			return true
+		end
+
+		local function release(id)
+			local s = applied[id]
+			if not s then return end
+			applied[id], loaded = nil, loaded - 1
+			if s.full then releaseFull(id, s); return end
+			local car, base, handle = getVehicle(id)
+			if car ~= 0 and car == s.car and base == s.base and handle == s.handle
+				and readPtr(car + 0x18) == s.clump and readPtr(s.clump + 4) == s.root then
+				local live, owned = atomics(s.clump), false
+				-- Адрес в пуле может повториться. Частная сетка остаётся живой
+				-- благодаря source, даже если GTA уже уничтожила исходный atomic.
+				for _, n in ipairs(live) do
+					local livePart = s.live[n]
+					if livePart and livePart.hidden and livePart.visible and livePart.geo == geometry(n)
+						and livePart.frame == readPtr(n+4) and livePart.flags == bit.band(flags(ptr(n)), 0x803) then
+						memory.setuint8(n+2, bit.bor(memory.getuint8(n+2), 4))
+					end
+					local old = s.saved[n]
+					if old and geometry(n) == old.geo and readPtr(n+4) == old.frame then
+						if not owned then untint(id); owned = true end
+						memory.setuint32(n+0x48, old.render)
+						local original = geometry(addr(old.copy))
+						if setGeo(ptr(n), ptr(original), 0) == nil or geometry(n) ~= original then supported = false end
+					end
+				end
+				if owned or s.installing then
+					walk(s.root, function(f, parent)
+						local saved = s.frames[f]
+						if saved and saved.parent == parent and saved.name == frameName(f)
+							and not setFrame(f, saved, saved.original) then supported = false end
+					end)
+				end
+			end
+			for _, old in pairs(s.saved) do
+				Skins.clearVehicleGlass(old.geo)
+				if destroy(old.copy) == 0 then supported = false end
+			end
+			if dropClump(s.source) == 0 then supported = false end
+		end
+
+		local function plate(s)
+			if #s.plates == 0 then return true end
+			local tex = readPtr(s.car + 0x588)
+			if tex == 0 or tex == s.plate then return true end
+			if not isMemoryOk(tex, 88, true) or readPtr(tex) == 0 then return false end
+			for _, material in ipairs(s.plates) do
+				if setTexture(ptr(material), ptr(tex)) == nil or readPtr(material) ~= tex then return false end
+			end
+			s.plate = tex
+			return true
+		end
+
+		-- Полная замена для легковых (тип 0): модель проходит шаги штатной
+		-- CVehicleModelInfo::SetClump (иерархия, стёкла, фары, детали повреждений) на
+		-- собственной копии CVehicleModelInfo, машине выдаётся экземпляр CreateInstance.
+		-- Цвета красит сама GTA по маркерам при каждой отрисовке.
+		-- Саму SetClump (0x4C95C0) не зовём: на неё вешаются плагины (VehFuncs и др.),
+		-- которые запоминают данные модели по номеру. Вызов на общей модели базы
+		-- подменял им данные 602, и следующая созданная Alpha падала в RpAtomicClone.
+		local allocStruct = ffi.cast("void*(__thiscall*)(void*)", 0x4C94C0)
+		local constructStruct = ffi.cast("void*(__thiscall*)(void*)", 0x4C8D60)
+		local clumpSetClump = ffi.cast("void(__thiscall*)(void*, void*)", 0x4C4F70)
+		local renderCallbacks = ffi.cast("void(__thiscall*)(void*)", 0x4C7B10)
+		local setFrameIds = ffi.cast("void(__thiscall*)(void*, uint32_t)", 0x4C5460)
+		local renderPipelines = ffi.cast("void(__thiscall*)(void*)", 0x4C8900)
+		local preprocess = ffi.cast("void(__thiscall*)(void*)", 0x4C8E60)
+		local reduceMaterials = ffi.cast("void(__thiscall*)(void*)", 0x4C8BD0)
+		local customPlate = ffi.cast("void(__thiscall*)(void*)", 0x4C9450)
+		local function setClump(info, source)
+			local p = ffi.cast("uint32_t*", info)
+			local vs = allocStruct(ptr(readPtr(0xB4E680)))
+			if vs == nil then return false end
+			p[0x5C/4] = addr(constructStruct(vs))
+			clumpSetClump(info, source)
+			renderCallbacks(info)
+			setFrameIds(info, readPtr(0x8A7740 + p[0x3C/4]*4))
+			renderPipelines(info)
+			preprocess(info)
+			reduceMaterials(info)
+			local b = ffi.cast("uint8_t*", info)
+			b[0x2D2], b[0x2D3], b[0x2D4], b[0x2D5] = 255, 255, 255, 255
+			customPlate(info)
+			return true
+		end
+		local createInstance = ffi.cast("void*(__thiscall*)(void*)", 0x4C9680)
+		local deleteRwObject = ffi.cast("void(__thiscall*)(void*)", 0x4C9890)
+		local txdAddRef = ffi.cast("void(__cdecl*)(int)", 0x731A00)
+		-- Копия делит с базой коллизию и словарь: DeleteRwObject удалил бы коллизию базы
+		-- (флаг «загружена с моделью») и снял чужую ссылку на словарь.
+		local function deleteInfo(info)
+			local p = ffi.cast("uint8_t*", info)
+			ffi.cast("uint32_t*", p + 0x14)[0] = 0
+			p[0x13] = bit.band(p[0x13], 0xF7)
+			txdAddRef(ffi.cast("int16_t*", p + 0xA)[0])
+			deleteRwObject(info)
+		end
+		local frameCreate = ffi.cast("void*(__cdecl*)()", 0x7F0410)
+		local frameAddChild = ffi.cast("void*(__cdecl*)(void*, void*)", 0x7F0B00)
+		local CAR_NODES, NODE_COUNT = 0x648, 25
+
+		-- CVehicleStructure берётся из пула (0xB4E680); пустой пул - нулевой указатель.
+		local function structSlots()
+			local pool = readPtr(0xB4E680)
+			if pool == 0 then return 0 end
+			local map, size, free = readPtr(pool + 4), readPtr(pool + 8), 0
+			if map == 0 or size <= 0 or size > 4096 then return 0 end
+			for i = 0, size - 1 do
+				if bit.band(memory.getuint8(map + i), 0x80) ~= 0 then free = free + 1 end
+			end
+			return free
+		end
+
+		local function frames(clump)
+			local found, root = {}, readPtr(clump + 4)
+			found[frameName(root)] = found[frameName(root)] or root
+			walk(root, function(f) local n = frameName(f); if n ~= "" and not found[n] then found[n] = f end end)
+			return found, root
+		end
+
+		-- Фары, стоп-сигналы и выхлоп GTA берёт из CVehicleStructure модели базы
+		-- (CAutomobile::PreRender). На время PreRender нашей машины подставляем в модель
+		-- базы свою структуру. Переходник стоит в слоте PreRender таблицы CAutomobile и
+		-- ищет машину в своей таблице: {машина, адрес поля m_pVehicleStruct, структура}.
+		local AUTO_VTABLE, PRERENDER = 0x871120, 17
+		local THUNK_SIG, SLOTS = 0x46525053, 16
+		local preTable
+		local function le(n) return bit.band(n, 255), bit.band(bit.rshift(n, 8), 255), bit.band(bit.rshift(n, 16), 255), bit.rshift(n, 24) % 256 end
+		local function preRenderTable()
+			if preTable then return preTable end
+			local slot = AUTO_VTABLE + PRERENDER*4
+			local current = readPtr(slot)
+			-- Скрипт перезапускали: переходник уже стоит, берём его таблицу.
+			if isMemoryOk(current - 8, 8) and readPtr(current - 8) == THUNK_SIG then
+				preTable = ffi.cast("uint32_t*", readPtr(current - 4))
+				for i = 0, SLOTS*3 - 1 do preTable[i] = 0 end
+				return preTable
+			end
+			local mem = ffi.C.VirtualAlloc(nil, 4096, 0x3000, 0x40)
+			if mem == nil then return nil end
+			local base = addr(mem)
+			local tbl, code = base + 0x100, base + 8
+			ffi.fill(ptr(tbl), SLOTS*12)
+			local o1, o2, o3, o4 = le(current)
+			local t1, t2, t3, t4 = le(tbl)
+			local bytes = {
+				0x56, 0x57, 0xBE, t1, t2, t3, t4, 0xBF, SLOTS, 0, 0, 0,  -- push esi; push edi; mov esi, tbl; mov edi, SLOTS
+				0x39, 0x0E, 0x74, 0x0F, 0x83, 0xC6, 0x0C, 0x4F, 0x75, 0xF6, -- cmp [esi], ecx; je found; add esi, 12; dec edi; jnz
+				0x5F, 0x5E, 0xB8, o1, o2, o3, o4, 0xFF, 0xE0,            -- pop edi; pop esi; jmp original
+				0x8B, 0x7E, 0x04, 0xFF, 0x37, 0x8B, 0x46, 0x08, 0x89, 0x07, -- found: edi = slot; push [edi]; [edi] = struct
+				0x57, 0xB8, o1, o2, o3, o4, 0xFF, 0xD0,                    -- push edi; call original (ecx = машина)
+				0x5F, 0x8F, 0x07, 0x5F, 0x5E, 0xC3,                        -- pop edi; pop [edi]; pop edi; pop esi; ret
+			}
+			for i, b in ipairs(bytes) do memory.setuint8(code + i - 1, b) end
+			memory.setuint32(base, THUNK_SIG)
+			memory.setuint32(base + 4, tbl)
+			memory.setuint32(slot, code, true)
+			preTable = ffi.cast("uint32_t*", tbl)
+			return preTable
+		end
+
+		local function preRenderSet(car, slotAddr, struct)
+			local t = preRenderTable()
+			if not t then return end
+			for i = 0, SLOTS - 1 do
+				if t[i*3] == car or (struct ~= 0 and t[i*3] == 0) then
+					t[i*3+1], t[i*3+2] = slotAddr, struct
+					t[i*3] = struct ~= 0 and car or 0
+					return
+				end
+			end
+		end
+
+		-- Открывающиеся фары в формате VehFuncs: узел f_popl=ax45s6 (ось, градусы, скорость).
+		-- Без VehFuncs они у других игроков не двигались бы - анимируем сами, как ZR-350:
+		-- открыты, пока заведён двигатель и горят фары.
+		local function findPops(inst)
+			local pops = {}
+			walk(readPtr(inst + 4), function(f)
+				local name = frameName(f)
+				if name:match("^f_pop") then
+					local axis, deg = name:match("a([xyz])(%-?[%d%.]+)")
+					local speed = tonumber(name:match("s([%d%.]+)")) or 6
+					if axis and tonumber(deg) then
+						local orig = ffi.new("float[16]")
+						ffi.copy(orig, ptr(f + 0x10), 64)
+						pops[#pops+1] = { frame = f, orig = orig, axis = axis, max = math.rad(tonumber(deg)), speed = math.rad(speed), angle = 0 }
+					end
+				end
+			end)
+			return pops
+		end
+
+		local function animatePops(s)
+			if not s.pops or #s.pops == 0 then return end
+			local car = s.car
+			local flags = memory.getuint8(car + 0x428)
+			local override = memory.getuint8(car + 0x4A8)
+			local siren = memory.getuint16(car + 0x45C)
+			local on = bit.band(memory.getuint8(car + 0x36), 0xF8) ~= 0x28 and bit.band(flags, 0x10) ~= 0
+				and (override == 2 or override ~= 1 and bit.band(flags, 0x40) ~= 0 or siren ~= 0 and siren ~= 0xFFFF)
+			local step = memory.getfloat(0xB7CB5C)
+			for _, p in ipairs(s.pops) do
+				local target = on and p.max or 0
+				local d = target - p.angle
+				if d ~= 0 then
+					local delta = p.speed * step * (d > 0 and 1 or -1) * (p.max < 0 and -1 or 1)
+					p.angle = (math.abs(delta) >= math.abs(d)) and target or p.angle + delta
+					local o, m = p.orig, ffi.cast("float*", p.frame + 0x10)
+					local c, sn = math.cos(p.angle), math.sin(p.angle)
+					ffi.copy(m, o, 64)
+					if p.axis == "x" then
+						for i = 0, 2 do m[4+i], m[8+i] = o[4+i]*c + o[8+i]*sn, o[8+i]*c - o[4+i]*sn end
+					elseif p.axis == "y" then
+						for i = 0, 2 do m[i], m[8+i] = o[i]*c - o[8+i]*sn, o[i]*sn + o[8+i]*c end
+					else
+						for i = 0, 2 do m[i], m[4+i] = o[i]*c + o[4+i]*sn, o[4+i]*c - o[i]*sn end
+					end
+					updateFrame(ptr(p.frame))
+				end
+			end
+		end
+
+		local function releaseFull(id, s)
+			preRenderSet(s.car, 0, 0)
+			local car, base, handle = getVehicle(id)
+			if s.inst ~= 0 and car ~= 0 and car == s.car and base == s.base and handle == s.handle
+				and readPtr(car + 0x18) == s.inst then
+				untint(id)
+				memory.copy(readPtr(s.old + 4) + 0x10, readPtr(s.inst + 4) + 0x10, 0x40, true)
+				memory.setuint32(car + 0x18, s.old)
+				for i = 0, NODE_COUNT - 1 do memory.setuint32(car + CAR_NODES + i*4, s.nodes[i]) end
+				updateFrame(ptr(readPtr(s.old + 4)))
+				for _, n in ipairs(atomics(s.inst)) do Skins.clearVehicleGlass(geometry(n)) end
+				if dropClump(ptr(s.inst)) == 0 then supported = false end
+			elseif s.inst ~= 0 and (car == 0 or readPtr(car + 0x18) ~= s.inst) then
+				-- Экземпляр удалила сама GTA вместе с машиной; прежний клон теперь наш.
+				if s.old ~= 0 and dropClump(ptr(s.old)) == 0 then supported = false end
+			end
+			if s.info then deleteInfo(s.info) end
+		end
+
+		local function applyFull(id, e, car, clump, handle, source)
+			local info = readPtr(MODEL_INFO_PTRS + e.base*4)
+			if not isMemoryOk(info, 0x308) or readPtr(info + 0x3C) ~= 0 or readPtr(info + 0x5C) == 0
+				or structSlots() < 4 then dropClump(source); return false end
+			local total, plates = 0, {}
+			for _, n in ipairs(atomics(addr(source))) do
+				total = total + cost(geometry(n), true, plates)
+				if total > 192 then dropClump(source); return false end
+			end
+			-- Копия модели базы: handling, тип, колёса. Структура и клон - свои.
+			local private = ffi.new("uint8_t[?]", 0x308)
+			ffi.copy(private, ptr(info), 0x308)
+			local pinfo = ffi.cast("uint32_t*", private)
+			pinfo[0x5C/4] = 0
+			local ok, done = pcall(setClump, private, source)
+			ok = ok and done
+			local s = { full = true, car = car, base = e.base, handle = handle, model = modelClump(e.base), old = clump,
+				inst = 0, bytes = 2*e.pc.dff.s + e.pc.txd.s, key = key(e.id, e.rev), plates = {}, nodes = {} }
+			if not ok or pinfo[7] ~= addr(source) or pinfo[0x5C/4] == 0 then
+				-- Не дошли до конца. Пока m_pRwObject не наш, DeleteRwObject уничтожил бы
+				-- клон модели базы - в этом случае теряем только структуру из пула.
+				if pinfo[7] == addr(source) and pinfo[0x5C/4] ~= 0 then deleteInfo(private) else dropClump(source) end
+				return false
+			end
+			s.info = private
+			applied[id], loaded = s, loaded + 1
+			local inst = addr(createInstance(private))
+			if inst == 0 then release(id); return false end
+			-- Номер машины: материалы carplate этого экземпляра.
+			for _, n in ipairs(atomics(inst)) do cost(geometry(n), true, s.plates) end
+			local named, root = frames(inst)
+			local oldRoot = readPtr(clump + 4)
+			memory.copy(root + 0x10, oldRoot + 0x10, 0x40, true)
+			for i = 0, NODE_COUNT - 1 do
+				local f = readPtr(car + CAR_NODES + i*4)
+				s.nodes[i] = f
+			end
+			local nodes = {}
+			for i = 0, NODE_COUNT - 1 do
+				local f = s.nodes[i]
+				if f ~= 0 then
+					local target = named[frameName(f)]
+					if not target then
+						-- Узла нет в загруженной модели: пустой узел на месте штатного,
+						-- чтобы двери, повреждения и колёса GTA не получили нулевой кадр.
+						target = addr(frameCreate())
+						if target == 0 then dropClump(ptr(inst)); release(id); return false end
+						memory.copy(target + 0x10, f + 0x10, 0x40, true)
+						local parent = named[frameName(readPtr(f + 4))] or root
+						if frameAddChild(ptr(parent), ptr(target)) == nil then dropClump(ptr(inst)); release(id); return false end
+					end
+					nodes[i] = target
+				else
+					nodes[i] = 0
+				end
+			end
+			untint(id)
+			for i = 0, NODE_COUNT - 1 do memory.setuint32(car + CAR_NODES + i*4, nodes[i]) end
+			memory.setuint32(car + 0x18, inst)
+			s.inst, s.clump, s.root = inst, inst, root
+			updateFrame(ptr(root))
+			if not plate(s) then release(id); return false end
+			s.pops = findPops(inst)
+			preRenderSet(car, info + 0x5C, pinfo[0x5C/4])
+			return true
+		end
+
+		local function apply(id, e, car, clump, handle, dff, txd)
+			local root, model = readPtr(clump + 4), modelClump(e.base)
+			if root == 0 or model == 0 or model == clump or not isMemoryOk(model, 12)
+				or memory.getuint8(model, false) ~= 2 or readPtr(model+4) == root then return false end
+			local source = loadSource(dff, txd)
+			if source == nil then return false end
+			if readPtr(readPtr(MODEL_INFO_PTRS + e.base*4) + 0x3C) == 0 then
+				local current, base, currentHandle = getVehicle(id)
+				if current ~= car or base ~= e.base or currentHandle ~= handle or readPtr(car+0x18) ~= clump or not intact(car) then
+					dropClump(source); return false
+				end
+				return applyFull(id, e, car, clump, handle, source)
+			end
+			local current, base, currentHandle = getVehicle(id)
+			if current ~= car or base ~= e.base or currentHandle ~= handle or readPtr(car+0x18) ~= clump
+				or readPtr(clump+4) ~= root or modelClump(base) ~= model or not intact(car) then
+				dropClump(source)
+				return false
+			end
+			local parts, plates = {}, {}
+			local layout = { nodes = {}, world = {}, baked = {} }
+			local sourceRoot = readPtr(addr(source) + 4)
+			if sourceRoot == 0 then dropClump(source); return false end
+			walk(sourceRoot, function(f, parent)
+				layout.nodes[frameName(f)] = f
+				layout.world[f] = mul(modelling(f), layout.world[parent] or matrix())
+			end)
+			for _, n in ipairs(atomics(addr(source))) do
+				local name = part(n)
+				if name ~= "" and geometry(n) ~= 0 then
+					parts[name] = n
+					if name:match("^wheel_[lr][fmb]$") then parts.wheel = parts.wheel_rf or parts.wheel or n end
+				end
+			end
+			local live = atomics(clump)
+			local state = { car = car, base = e.base, handle = handle, model = model, clump = clump, root = root, source = source,
+				bytes = 2*e.pc.dff.s + e.pc.txd.s, saved = {}, frames = {}, live = {}, count = #live, installing = true, plates = plates, paint = {}, key = key(e.id, e.rev) }
+			local body, budget = false, 0
+			applied[id], loaded = state, loaded + 1
+			if not prepare(state) then release(id); return false end
+			untint(id)
+			for _, n in ipairs(live) do
+				local frame, mask = readPtr(n+4), bit.band(flags(ptr(n)), 0x803)
+				if frame == 0 or geometry(n) == 0 then release(id); return false end
+				local name = part(n)
+				local src = parts[name]
+				if not src and name:match("^wheel_[lr][fmb]$") then src = parts.wheel end
+				if not src and name:match("_dam$") then src = parts[(name:gsub("_dam$", "_ok"))] end
+				if not src and (name == "wheel_front" or name == "wheel_rear") then
+					src = parts.wheel_front or parts.wheel_rear
+				end
+				if name:match("^ug_") or mask >= 0x800 and not name:match("^wheel_") and not name:match("^bump_") then src = nil end
+				local geo = geometry(src or n)
+				local livePart = { frame = frame, flags = mask, geo = geo }
+				state.live[n] = livePart
+				if not src then
+					livePart.hidden, livePart.visible = true, bit.band(memory.getuint8(n+2), 4) ~= 0
+					hide(n)
+				else
+					budget = budget + cost(geo, true, plates)
+					if budget > 192 then release(id); return false end
+					local copy = clone(ptr(n))
+					if copy == nil then release(id); return false end
+					state.saved[n] = { copy = copy, geo = geo, frame = frame, render = readPtr(n+0x48) }
+					if geometry(addr(copy)) ~= geometry(n) or not place(state, layout, frame, readPtr(src + 4), geo)
+						or setGeo(ptr(n), ptr(geo), 0) == nil or geometry(n) ~= geo then release(id); return false end
+					local render = readPtr(src+0x48)
+					if render ~= 0 and not name:match("^wheel") then memory.setuint32(n+0x48, render) end
+					if name == "chassis" or name == "boat_hi" then body = true end
+				end
+			end
+			if not body or not plate(state) then release(id); return false end
+			state.installing = false
+			return true
+		end
+
+		local function checkCache(e)
+			local d, t = e.pc.dff, e.pc.txd
+			d.have = valid(dir .. d.f, d) ~= nil
+			t.have = valid(dir .. t.f, t) ~= nil
+		end
+
+		local function fetch(file, descriptor, done)
+			local now = os.time()
+			if pending[file] then return end
+			serial = serial + 1
+			local request = { untilTime = now + 60, version = version, descriptor = descriptor }
+			pending[file] = request
+			createDirectory(getWorkingDirectory() .. "\\resource")
+			createDirectory(getWorkingDirectory() .. "\\resource\\sfrp")
+			createDirectory(dir)
+			local tmp = dir .. file .. "." .. now .. "." .. serial .. ".part"
+			request.tmp = tmp
+			downloadUrlToFile(url .. file .. "?v=" .. version .. "&t=" .. now, tmp, function(_, status)
+				if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then return end
+				if pending[file] ~= request or version ~= request.version then os.remove(tmp); return end
+				pending[file] = nil
+				if descriptor and not valid(tmp, descriptor) then
+					os.remove(tmp)
+					descriptor.error = now + 15
+				elseif done then
+					done(tmp)
+				else
+					os.remove(dir .. file)
+					if os.rename(tmp, dir .. file) then
+						descriptor.error, descriptor.have = nil, true
+					else
+						os.remove(tmp)
+						descriptor.error = now + 15
+					end
+				end
+			end)
+		end
+
+		function V.manifest(v)
+			v = v % 4294967296
+			if v == version then return end
+			version, entries, pending, retry, refresh = v, {}, {}, {}, 0
+			V.list, bulk, V.listed, prompted = {}, false, false, false
+		end
+		function V.assign(bs)
+			local id = raknetBitStreamReadInt16(bs)
+			local model = raknetBitStreamReadInt32(bs) % 4294967296
+			local rev, base = raknetBitStreamReadInt16(bs) % 65536, raknetBitStreamReadInt16(bs)
+			if id < 1 or id >= 2000 then return end
+			if model == 0 or rev == 0 or base < 400 or base > 611 then V.forget(id); return end
+			wanted[id] = { id = model, base = base, rev = rev }
+		end
+		function V.skipMod(id, event, component)
+			if not applied[id] then return false end
+			if event == 1 then return true end
+			return event == 2 and component >= 1000 and component <= 1193 and component ~= 1008
+				and component ~= 1009 and component ~= 1010 and component ~= 1086 and component ~= 1087
+		end
+		function V.forget(id)
+			wanted[id] = nil
+			if applied[id] and mainThread == ffi.C.GetCurrentThreadId() then release(id) end
+		end
+		function V.reset()
+			for id in pairs(applied) do V.forget(id) end
+			version, entries, wanted, pending, retry, refresh = 0, {}, {}, {}, {}, 0
+			V.list, V.listed, V.debug, bulk, prompted, dialogOpen = {}, false, false, false, false, false
+		end
+		local function readList(tmp)
+			local f = io.open(tmp, "rb")
+			if not f then return end
+			local bytes = f:read(2097153)
+			f:close()
+			if not bytes or #bytes > 2097152 then os.remove(tmp); return end
+			local ok, data = pcall(decodeJson, bytes)
+			os.remove(tmp)
+			if not ok or type(data) ~= "table" or data.v ~= version or type(data.vehicles) ~= "table" then return end
+			for _, e in ipairs(data.vehicles) do
+				if type(e) == "table" and type(e.id) == "number" and type(e.rev) == "number" and type(e.pc) == "table" then
+					local k = key(e.id, e.rev)
+					local d, t = e.pc.dff, e.pc.txd
+					if type(d) == "table" and type(t) == "table" and d.f == k .. ".dff" and t.f == k .. ".txd"
+						and type(d.s) == "number" and type(t.s) == "number" and d.s > 0 and t.s > 0 and d.s + t.s <= 6291456
+						and d.s % 1 == 0 and t.s % 1 == 0 and e.id > 0 and e.id <= 4294967295 and e.id % 1 == 0
+						and e.rev >= 1 and e.rev <= 65535 and e.rev % 1 == 0
+						and type(e.base) == "number" and e.base >= 400 and e.base <= 611 and e.base % 1 == 0
+						and type(d.h) == "string" and #d.h == 32 and d.h:match("^%x+$")
+						and type(t.h) == "string" and #t.h == 32 and t.h:match("^%x+$") then
+						d.h, t.h = d.h:lower(), t.h:lower()
+						d.have, t.have, d.error, t.error = nil, nil, nil, nil
+						local label = e.name
+						e.label = type(label) == "string" and #label <= 128 and label:gsub("[%c%%]", "") or ""
+						entries[e.id] = e
+					end
+				end
+			end
+			cleanCache(dir, entries)
+			for _, e in pairs(entries) do V.list[#V.list+1] = e end
+			table.sort(V.list, function(a, b) return a.id < b.id end)
+			refresh, V.listed = math.huge, true
+		end
+		function V.setMode(mode)
+			setConfig("vehicles_mode", mode)
+			bulk, prompted = false, false
+			if mode == SKINS_OFF then
+				pending = {}
+				if not V.listed then refresh = 0 end
+			end
+		end
+		function V.downloadAll()
+			if cfg.vehicles_mode == SKINS_OFF then V.setMode(SKINS_NEEDED) end
+			bulk = true
+		end
+		function V.clearCache()
+			V.setMode(SKINS_OFF)
+			cleanCache(dir, {})
+			for _, e in ipairs(V.list) do e.pc.dff.have, e.pc.txd.have = false, false end
+		end
+		function V.stats()
+			local have, total, missing = 0, 0, 0
+			for _, e in ipairs(V.list) do
+				local d, t = e.pc.dff, e.pc.txd
+				total = total + d.s + t.s
+				if d.have and t.have then have = have + 1 end
+				missing = missing + (not d.have and d.s or 0) + (not t.have and t.s or 0)
+			end
+			return have, total, missing, next(pending) ~= nil, supported, version
+		end
+		function V.status(e)
+			local d, t = e.pc.dff, e.pc.txd
+			if pending[d.f] or pending[t.f] then return "загрузка" end
+			if d.error or t.error then return "ошибка загрузки" end
+			if retry[key(e.id, e.rev)] then return "ошибка модели" end
+			if d.have == nil then return "проверка" end
+			return d.have and t.have and "скачана" or "не скачана"
+		end
+
+		local function downloads()
+			local now = os.time()
+			for file, r in pairs(pending) do
+				if now >= r.untilTime then
+					pending[file] = nil
+					os.remove(r.tmp)
+					if r.descriptor then r.descriptor.error = now + 15 end
+				end
+			end
+			if now >= refresh then
+				refresh = now + 15
+				fetch("manifest.json", nil, readList)
+			end
+			if not V.listed then return end
+			local mode = cfg.vehicles_mode
+			local needed = {}
+			for id, a in pairs(wanted) do
+				local e = entries[a.id]
+				if e and e.rev == a.rev and e.base == a.base then needed[e] = true end
+			end
+			local missing, checking = 0, false
+			for _, e in ipairs(V.list) do
+				local d, t = e.pc.dff, e.pc.txd
+				if d.have == nil then
+					if checking then return end
+					checkCache(e)
+					checking = true
+				end
+				if not d.have or not t.have then
+					missing = missing + (not d.have and d.s or 0) + (not t.have and t.s or 0)
+					if not next(pending) and (bulk or mode == SKINS_ALL or mode == SKINS_NEEDED and needed[e]) then
+						local f = not d.have and d or t
+						if not f.error or f.error <= now then fetch(f.f, f) end
+					end
+				end
+			end
+			if missing == 0 then bulk = false end
+			if dialogOpen then
+				local result, button = sampHasDialogRespond(dialog)
+				if result then
+					dialogOpen = false
+					if button == 1 then V.setMode(SKINS_ALL) end
+				end
+			elseif mode == SKINS_ASK and missing > 0 and not prompted and not sampIsDialogActive() and not sampIsChatInputActive() then
+				prompted, dialogOpen = true, true
+				sampShowDialog(dialog, "{68A8BA}Транспорт игроков", string.format("Скачать недостающие модели транспорта (%.1f МБ)?", missing/1048576), "Скачать", "Позже", 0)
+			end
+		end
+
+		function V.process()
+			mainThread = ffi.C.GetCurrentThreadId()
+			local enabled = supported and cfg.vehicles_mode ~= SKINS_OFF and has(64)
+			for id, s in pairs(applied) do
+				local car, base, handle = getVehicle(id)
+				local a = wanted[id]
+				local e = a and entries[a.id]
+				if not enabled or not e or e.rev ~= a.rev or e.base ~= base or s.key ~= key(a.id, a.rev)
+					or a.base ~= base or car ~= s.car or readPtr(car + 0x18) ~= s.clump
+					or handle ~= s.handle or modelClump(base) ~= s.model or readPtr(s.clump + 4) ~= s.root or not intact(car)
+					or not (s.full or unchanged(s)) or not plate(s) then
+					release(id)
+				elseif not s.full then
+					repaint(s)
+				else
+					animatePops(s)
+				end
+			end
+			if not enabled or not supported or version == 0 then return end
+			downloads()
+			for id, a in pairs(wanted) do
+				local e = entries[a.id]
+				if not applied[id] and loaded < 12 and e and e.rev == a.rev and e.base == a.base and e.pc.dff.have and e.pc.txd.have then
+					local car, base, handle = getVehicle(id)
+					if car ~= 0 and base == a.base and intact(car) and room(2*e.pc.dff.s + e.pc.txd.s) then
+						local d, t, k = e.pc.dff, e.pc.txd, key(e.id, e.rev)
+						local clump = readPtr(car + 0x18)
+						if clump ~= 0 and (retry[k] or 0) <= os.time() then
+							local dff = valid(dir .. d.f, d)
+							local txd = dff and valid(dir .. t.f, t)
+							if not dff or not txd then
+								d.have, t.have = dff ~= nil, txd ~= nil
+							else
+								retry[k] = nil
+								local ok, installed = pcall(apply, id, e, car, clump, handle, dff, txd)
+								if not ok or not installed then
+									release(id)
+									retry[k] = os.time() + 60
+								end
+								return
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	initVehicles()
 
 	function Skins.forget(playerId)
 		assigned[playerId] = nil
@@ -2447,6 +3563,38 @@ do
 			end
 		end
 
+		if has(64) and imgui.CollapsingHeader(u8("Транспорт игроков")) then
+			local v = Skins.vehicles
+			imgui.TextWrapped(u8("Модели с сайта для отдельных машин. Характеристики остаются от GTA. Визуальный тюнинг и покрасочные работы не показываются."))
+			for _, mode in ipairs({ SKINS_ASK, SKINS_ALL, SKINS_NEEDED, SKINS_OFF }) do
+				if imgui.RadioButtonBool(u8(SKINS_MODES[mode]) .. "##vehicles", cfg.vehicles_mode == mode) and cfg.vehicles_mode ~= mode then
+					v.setMode(mode)
+				end
+			end
+			local have, total, missing, active, supported, version = v.stats()
+			imgui.TextDisabled(u8("Папка: moonloader\\resource\\sfrp\\vehicles"))
+			if not supported then
+				imgui.TextWrapped(u8("Замена недоступна в этой сборке игры."))
+			elseif cfg.vehicles_mode == SKINS_OFF then
+				imgui.TextDisabled(u8("Показ и загрузка отключены."))
+			elseif version == 0 then
+				imgui.TextDisabled(u8("Ожидание списка от сервера."))
+			elseif not v.listed then
+				imgui.TextDisabled(u8(active and "Загрузка списка..." or "Список недоступен. Повторим автоматически."))
+			end
+			imgui.TextDisabled(u8(string.format("Скачано %d из %d (%.1f из %.1f МБ), осталось %.1f МБ",
+				have, #v.list, (total-missing)/1048576, total/1048576, missing/1048576)))
+			if active then
+				imgui.TextDisabled(u8("Скачивание..."))
+			elseif missing > 0 and imgui.Button(u8("Скачать недостающие##vehicles"), imgui.ImVec2(-1, 0)) then
+				v.downloadAll()
+			end
+			if total > missing and imgui.Button(u8("Очистить кэш и отключить показ"), imgui.ImVec2(-1, 0)) then v.clearCache() end
+			for _, e in ipairs(v.list) do
+				imgui.TextWrapped(e.label .. u8(string.format(" #%u, версия %d, GTA %d, %.2f МБ - %s",
+					e.id, e.rev, e.base, (e.pc.dff.s + e.pc.txd.s)/1048576, v.status(e))))
+			end
+		end
 		if has(Skins.maps.FEATURE) and imgui.CollapsingHeader(u8("Маппинг игроков")) then
 			local maps = Skins.maps
 			imgui.TextWrapped(u8("Замена моделей и текстур карты, которую игроки загрузили на сайте."))
@@ -2599,6 +3747,7 @@ local function resetSession()
 	clearTint()
 	Skins.reset()
 	Skins.maps.reset()
+	Skins.vehicles.reset()
 	-- Команду держим только на сервере, который подтвердил трассера: на чужом /tracers - его
 	if tracersCommand then
 		sampUnregisterChatCommand("tracers")
@@ -2650,6 +3799,10 @@ local function handlePacket(bs)
 	elseif id == ID_SKIN_MANIFEST and has(F_SKINS) then
 		Skins.onManifest(bs)
 
+	elseif id == 1010 and has(64) then
+		Skins.vehicles.assign(bs)
+	elseif id == 1011 and has(64) then
+		Skins.vehicles.manifest(raknetBitStreamReadInt32(bs))
 	elseif id == Skins.maps.ID_MANIFEST and has(Skins.maps.FEATURE) then
 		Skins.maps.onManifest(bs)
 	end
@@ -2660,6 +3813,20 @@ local joined = false             -- пришёл InitGame: представиться заново
 function onReceiveRpc(id, bs)
 	if id == RPC_INIT_GAME then
 		joined = true
+		return
+	end
+	-- ScmEvent: не передаём GTA визуальный тюнинг уже заменённой машины.
+	-- Снятие ранее установленных деталей оставляем игре, сверяем живые узлы в process.
+	if id == 96 then
+		local ok, skip = pcall(function()
+			raknetBitStreamResetReadPointer(bs)
+			raknetBitStreamReadInt16(bs)
+			local event = raknetBitStreamReadInt32(bs)
+			local vehicle = raknetBitStreamReadInt32(bs)
+			return Skins.vehicles.skipMod(vehicle, event, raknetBitStreamReadInt32(bs))
+		end)
+		raknetBitStreamResetReadPointer(bs)
+		if ok and skip then return false end
 		return
 	end
 	if id ~= RPC_WORLD_VEHICLE_REMOVE and id ~= RPC_SERVER_QUIT and id ~= RPC_WORLD_PLAYER_REMOVE then
@@ -2675,6 +3842,7 @@ function onReceiveRpc(id, bs)
 			typing[entityId] = nil
 			Skins.forget(entityId) -- при новом стриме сервер пришлёт скин снова
 		else
+			Skins.vehicles.forget(entityId)
 			if buffers[entityId] then
 				-- Снимаем копию до того, как SA-MP удалит машину
 				detachVehicle(entityId)
@@ -2699,6 +3867,7 @@ end
 
 function onReceivePacket(id, bs)
 	if id == PACKET_DISCONNECTION_NOTIFICATION or id == PACKET_CONNECTION_LOST or id == PACKET_CONNECTION_BANNED then
+		Skins.vehicles.reset()
 		detachAll()
 		clearTint()
 		return
@@ -2740,6 +3909,7 @@ end
 -- Скрипт выгружается (ошибка, Ctrl+R, выход) - возвращаем машинам исходный handling
 function onScriptTerminate(script, quitGame)
 	if script == thisScript() and not quitGame then
+		Skins.vehicles.reset()
 		detachAll()
 		clearTint()
 		hideRain(false)
@@ -2858,6 +4028,7 @@ function main()
 			updateTint()
 			Skins.process(now)
 			Skins.maps.process(now)
+			Skins.vehicles.process()
 			if tracersEnabled then
 				drawTracers()
 			end
