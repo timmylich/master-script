@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.4.0"
+local VERSION = "1.5.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -3388,7 +3388,330 @@ end
 ------------------------------------------------------------------------------------------
 
 -- Вне блока - только то, что нужно остальному скрипту (у Lua не больше 200 локальных на файл)
+local SS = {
+	profile = {
+		width = {800, 100, 8192}, height = {700, 100, 8192},
+		frame_x = {0, 0, 8192}, frame_y = {0, 0, 8192}, font = {18, 12, 30},
+		left = {7, 0, 300}, top = {7, 0, 300}, x = {0, -300, 8192}, y = {0, -300, 8192},
+		png = {0, 0, 1}, quality = {90, 1, 100}, lines = {10, 1, 30},
+		players = {1, 0, 1}, server = {1, 0, 1}, ooc = {1, 0, 1}, ads = {1, 0, 1},
+	},
+}
+for key, spec in pairs(SS.profile) do
+	CONFIG["ss_" .. key] = spec
+	for i = 1, 3 do CONFIG["ss" .. i .. "_" .. key] = spec end
+end
+CONFIG.ss_grid = {0, 0, 1}
+CONFIG.ss_auto = {0, 0, 1}
+CONFIG.ss_speed = {8, 1, 40}
+CONFIG.ss_sensitivity = {12, 1, 60}
+CONFIG.ss_step = {10, 1, 50}
+
+for key, spec in pairs(CONFIG) do
+	if cfg[key] == nil then cfg[key] = spec[1] end
+end
+
 local menuOpen, initMenu, toggleMenu
+
+-- FastSS uses the game's own back buffer (including exclusive fullscreen).
+-- Resolve MSAA before readback. GDI+ encodes the selected rectangle with
+-- the original row stride, so neither a desktop capture nor a rescale is needed.
+ffi.cdef[[
+	typedef struct { unsigned format, type, usage, pool, samples, quality, width, height; } SSDesc;
+	typedef struct { int pitch; unsigned char* pixels; } SSRect;
+	typedef struct { unsigned int version; void *callback; int thread, codecs; } SSStartup;
+	typedef struct { uint32_t a; uint16_t b,c; uint8_t d[8]; } SSGuid;
+	typedef struct { SSGuid guid; unsigned count, type; void* value; } SSParam;
+	typedef struct { unsigned count; SSParam param; } SSParams;
+	int __stdcall MultiByteToWideChar(unsigned int, unsigned long, const char*, int, uint16_t*, int);
+	int __stdcall GdiplusStartup(uintptr_t*, const SSStartup*, void*);
+	void __stdcall GdiplusShutdown(uintptr_t);
+	int __stdcall GdipCreateBitmapFromScan0(int,int,int,int,unsigned char*,void**);
+	int __stdcall GdipSaveImageToFile(void*,const uint16_t*,const SSGuid*,const SSParams*);
+	int __stdcall GdipDisposeImage(void*);
+]]
+
+function SS.encode(rect, w, h, png, quality, path)
+	local gd = ffi.load("gdiplus")
+	local token, image = ffi.new("uintptr_t[1]"), ffi.new("void*[1]")
+	local encoder = ffi.new("SSGuid", {png and 0x557cf406 or 0x557cf401, 0x1a04, 0x11d3,
+		{0x9a,0x73,0,0,0xf8,0x1e,0xf3,0x2e}})
+	local params = ffi.new("SSParams")
+	local q = ffi.new("uint32_t[1]", quality)
+	params.count, params.param.count, params.param.type, params.param.value = 1, 1, 4, q
+	params.param.guid = ffi.new("SSGuid", {0x1d5be4b5,0xfa4a,0x452d,{0x9c,0xdd,0x5d,0xb3,0x51,0x05,0xe7,0xeb}})
+	local wide = ffi.new("uint16_t[?]", #path + 1)
+	assert(ffi.C.MultiByteToWideChar(0, 0, path, -1, wide, #path + 1) > 0, "path")
+	assert(gd.GdiplusStartup(token, ffi.new("SSStartup", {1}), nil) == 0, "GDI+")
+	local ok, err = pcall(function()
+		-- PixelFormat32bppRGB ignores the unused alpha channel of the back buffer.
+		assert(gd.GdipCreateBitmapFromScan0(w, h, rect.pitch, 0x22009, rect.pixels, image) == 0, "bitmap")
+		if png then
+			assert(gd.GdipSaveImageToFile(image[0], wide, encoder, nil) == 0, "PNG")
+		else
+			assert(gd.GdipSaveImageToFile(image[0], wide, encoder, params) == 0, "JPEG")
+		end
+	end)
+	if image[0] ~= nil then gd.GdipDisposeImage(image[0]) end
+	gd.GdiplusShutdown(token[0])
+	if not ok then error(err) end
+end
+
+function SS.bounds(sw, sh)
+	local w, h = math.min(sw, cfg.ss_width), math.min(sh, cfg.ss_height)
+	return math.min(sw-w, cfg.ss_frame_x), math.min(sh-h, cfg.ss_frame_y), w, h
+end
+
+function SS.capture()
+	local device = ffi.cast("void***", getD3DDevicePtr())
+	assert(device ~= nil, "D3D9")
+	local surfaces, locked = {}
+	local function method(obj, slot, args)
+		return ffi.cast("int (__stdcall*)(void*" .. args .. ")", obj[0][slot])
+	end
+	local function surface(slot, args, ...)
+		local out = ffi.new("void**[1]")
+		local call = method(device, slot, args)
+		local hr
+		if slot == 18 then -- GetBackBuffer
+			hr = call(device, 0, 0, 0, out)
+		else
+			local width, height, format = ...
+			if slot == 28 then -- CreateRenderTarget
+				hr = call(device, width, height, format, 0, 0, 0, out, nil)
+			else -- CreateOffscreenPlainSurface, D3DPOOL_SYSTEMMEM
+				hr = call(device, width, height, format, 2, out, nil)
+			end
+		end
+		assert(hr == 0 and out[0] ~= nil, "surface " .. slot)
+		local obj = ffi.cast("void***", out[0])
+		surfaces[#surfaces+1] = obj
+		return obj
+	end
+	local ok, err = pcall(function()
+		local back = surface(18, ",unsigned,unsigned,int,void***")
+		local d = ffi.new("SSDesc")
+		assert(method(back, 12, ",SSDesc*")(back, d) == 0, "GetDesc")
+		assert(d.format == 21 or d.format == 22, "32-bit display required")
+		if d.samples ~= 0 then
+			local resolved = surface(28, ",unsigned,unsigned,int,int,unsigned,int,void***,void*", d.width,d.height,d.format)
+			local stretch = method(device, 34, ",void*,void*,void*,void*,int")
+			assert(stretch(device, back, nil, resolved, nil, 0) == 0, "StretchRect")
+			back = resolved
+		end
+		local sys = surface(36, ",unsigned,unsigned,int,int,void***,void*", d.width,d.height,d.format)
+		assert(method(device, 32, ",void*,void*")(device, back, sys) == 0, "GetRenderTargetData")
+		local rect = ffi.new("SSRect")
+		assert(method(sys, 13, ",SSRect*,void*,unsigned")(sys, rect, nil, 16) == 0, "LockRect")
+		locked = sys
+		local dir = getGameDirectory() .. "\\screenshots"
+		createDirectory(dir)
+		local png = cfg.ss_png == 1
+		local name = os.date("sa_%Y%m%d_%H%M%S_") .. tostring(getGameTimer()) .. (png and ".png" or ".jpg")
+		local x, y, w, h = SS.bounds(d.width, d.height)
+		assert(rect.pixels ~= nil and rect.pitch >= d.width*4, "back buffer pitch")
+		rect.pixels = rect.pixels + y*rect.pitch + x*4
+		SS.encode(rect, w, h, png, cfg.ss_quality, dir .. "\\" .. name)
+		SS.last = name
+	end)
+	if locked then method(locked, 14, "")(locked) end
+	for i = #surfaces, 1, -1 do method(surfaces[i], 2, "")(surfaces[i]) end
+	if not ok then error(err) end
+end
+
+function SS.camera(on, owned)
+	if not on then
+		if SS.cam then restoreCameraJumpcut() end
+		SS.cam = nil
+		return
+	end
+	local x,y,z = getActiveCameraCoordinates()
+	local tx,ty,tz = getActiveCameraPointAt()
+	local dx, dy = tx-x, ty-y
+	SS.cam = {x=x, y=y, z=z, yaw=math.atan2(dy, dx),
+		pitch=math.atan2(tz-z, math.sqrt(dx*dx+dy*dy)), owned=owned, tick=localClock()}
+end
+
+function SS.fly(blocked, now)
+	local c = SS.cam
+	local dt = math.min(0.1, math.max(0, now-c.tick))
+	c.tick = now
+	if not blocked and not c.lock then
+		local dx,dy = getPcMouseMovement()
+		local k = cfg.ss_sensitivity * 0.00025
+		c.yaw = c.yaw - dx*k
+		c.pitch = math.max(-1.55, math.min(1.55, c.pitch - dy*k))
+		local function axis(a,b) return (isKeyDown(a) and 1 or 0) - (isKeyDown(b) and 1 or 0) end
+		local speed = cfg.ss_speed * dt
+		local f, r = axis(73,75)*speed, axis(76,74)*speed
+		c.x = c.x + f*math.cos(c.yaw) + r*math.sin(c.yaw)
+		c.y = c.y + f*math.sin(c.yaw) - r*math.cos(c.yaw)
+		c.z = c.z + axis(79,85)*speed
+	end
+	local h = math.cos(c.pitch)*10
+	setFixedCameraPosition(c.x, c.y, c.z, 0, 0, 0)
+	pointCameraAtPoint(c.x+h*math.cos(c.yaw), c.y+h*math.sin(c.yaw), c.z+10*math.sin(c.pitch), 2)
+end
+
+-- _chat.asi replaces CChat::AddEntry, but its ImGui renderer still respects
+-- CChat::m_nMode. Read the active room only while drawing our own frame.
+function SS.asiHistory()
+	local base = getModuleHandle and getModuleHandle("_chat.asi")
+	if not base or base == 0 or not isMemoryOk(base, 0x200) then return end
+	local read = memory.getuint32
+	-- Only the inspected x86 build. Check PE header and relocated references
+	-- in the draw routine before following any plugin-owned pointers.
+	if read(base+0x3C) ~= 0x118 or read(base+0x118) ~= 0x4550
+		or read(base+0x120) ~= 0x6665C99A or read(base+0x168) ~= 0x146000
+		or not isMemoryOk(base+0x1069D, 0x38)
+		or read(base+0x1069D) ~= base+0x115224 or read(base+0x106D1) ~= base+0x1152F4
+		or not isMemoryOk(base+0x1151A0, 0x164) then return end
+
+	-- MSVC deque of room pointers, four pointers per block (draw at +106A7).
+	local active = read(base+0x1151A0)
+	local rooms, size = read(base+0x1152F4), read(base+0x1152F8)
+	local first, count = read(base+0x1152FC), read(base+0x115300)
+	if active >= count or count > size*4 or size > 4096 or not isMemoryOk(rooms, size*4) then return end
+	local index = (first+active) % (size*4)
+	local block = read(rooms+math.floor(index/4)*4)
+	if not isMemoryOk(block, 16) then return end
+	local room = read(block+index%4*4)
+	if not isMemoryOk(room, 0x40) then return end
+
+	-- Room deque has one 64-byte message per block (draw at +14039).
+	local entries, capacity = read(room+0x30), read(room+0x34)
+	local start, lines = read(room+0x38), read(room+0x3C)
+	if lines > capacity or capacity > 4096 or (lines > 0 and not isMemoryOk(entries, capacity*4)) then return end
+	return function(i)
+		local slot = (start+lines-1 - (99-i)) % capacity -- SA-MP index 99 is newest
+		local entry = read(entries+slot*4)
+		if not isMemoryOk(entry, 0x40) then return end
+		-- UTF-8 std::string at +24, inline up to 15 bytes.
+		local len, cap = read(entry+0x34), read(entry+0x38)
+		if len == 0 or len > 4096 or len > cap then return end
+		local ptr = entry+0x24
+		if cap > 15 then
+			ptr = read(ptr)
+			if not isMemoryOk(ptr, len) then return end
+		end
+		local text = ffi.string(ffi.cast("const char*", ptr), len)
+		local color = read(entry+0x3C)
+		-- The plugin flattens type 2 into "%s: {%06x}%s" at +11F30.
+		local prefix, hex, body = text:match("^([%w_%.%[%]%(%)%$@=%-]+:) {(%x%x%x%x%x%x)}(.*)$")
+		if prefix then return body, prefix, tonumber(hex,16), color end
+		return text, "", color
+	end, math.max(0, 100-lines)
+end
+
+function SS.syncChat()
+	if SS.frame or SS.pending then
+		if SS.mode == nil then SS.mode = sampGetChatDisplayMode() end
+		sampSetChatDisplayMode(0)
+	elseif SS.mode ~= nil then
+		sampSetChatDisplayMode(SS.mode)
+		SS.mode = nil
+	end
+end
+
+function SS.stopDrag()
+	if SS.drag then saveConfig() end
+	SS.drag, SS.edit = nil, false
+end
+
+function SS.notify(text)
+	SS.notice, SS.untilTime = text, localClock() + 3
+end
+
+function SS.toggleFrame()
+	SS.stopDrag()
+	SS.frame, SS.scroll = not SS.frame, 0
+	SS.syncChat()
+	if SS.frame then
+		if cfg.ss_auto == 1 and not SS.cam then SS.camera(true, true) end
+	elseif SS.cam and SS.cam.owned then
+		SS.camera(false)
+	end
+end
+
+function SS.reset()
+	SS.stopDrag()
+	SS.notice = nil
+	SS.frame, SS.pending, SS.scroll = false, nil, 0
+	if SS.open then SS.open[0] = false end
+	SS.camera(false)
+	if isSampAvailable() then SS.syncChat() else SS.mode = nil end
+end
+
+function SS.shoot()
+	if SS.pending then return end
+	SS.stopDrag()
+	menuOpen[0], SS.open[0] = false, false
+	SS.pending, SS.ready, SS.at = 2, false, localClock()
+	SS.syncChat()
+end
+
+function SS.present()
+	if not SS.ready or not SS.pending then return end
+	SS.ready = false
+	SS.pending = SS.pending - 1
+	if SS.pending > 0 then return end
+	local ok, err = pcall(SS.capture)
+	SS.pending = nil
+	SS.syncChat()
+	if not ok then log("FastSS: %s", tostring(err)) end
+	SS.notify(ok and "Сохранено в screenshots\\" .. SS.last or "FastSS Не удалось сделать снимок.")
+end
+
+function SS.move(x, y)
+	local w,h = getScreenResolution()
+	setConfig("ss_x", math.max(-cfg.ss_left, math.min(math.min(w,cfg.ss_width)-80-cfg.ss_left, x)))
+	setConfig("ss_y", math.max(-cfg.ss_top, math.min(math.min(h,cfg.ss_height)-cfg.ss_font-1-cfg.ss_top, y)))
+	saveConfig()
+end
+
+function SS.tick(now)
+	if not SS.open then return end
+	if SS.pending and now - SS.at > 5 then
+		SS.pending = nil
+		SS.syncChat()
+		SS.notify("Время ожидания снимка истекло.")
+	end
+	local busy = sampIsChatInputActive() or sampIsDialogActive() or sampIsScoreboardOpen() or isSampfuncsConsoleActive()
+	if not busy and not SS.pending and wasKeyPressed(0x71) then
+		menuOpen[0] = false
+		SS.open[0] = not SS.open[0]
+	end
+	SS.edit = SS.frame and not busy and not menuOpen[0] and not SS.open[0] and not SS.pending and isKeyDown(0x12)
+	if not SS.edit and SS.drag then SS.stopDrag() end
+	local blocked = busy or menuOpen[0] or SS.open[0] or SS.pending or SS.edit or sampIsCursorActive()
+	if not blocked then
+		if wasKeyPressed(0x78) then SS.toggleFrame() end
+		if wasKeyPressed(0x72) then SS.camera(not SS.cam) end
+		if wasKeyPressed(0x7B) then
+			setConfig("ss_png", 1-cfg.ss_png)
+			saveConfig()
+			if not SS.frame then chat(cfg.ss_png == 1 and "FastSS PNG" or "FastSS JPEG") end
+		end
+		if wasKeyPressed(0x7A) then SS.shoot() end
+		if (SS.cam or SS.frame) and wasKeyPressed(80) then
+			if not SS.cam then SS.camera(true, true) end
+			SS.cam.lock = not SS.cam.lock
+		end
+		if SS.frame then
+			local step, x, y = cfg.ss_step, cfg.ss_x, cfg.ss_y
+			if wasKeyPressed(37) then SS.move(x-step, y) end
+			if wasKeyPressed(39) then SS.move(x+step, y) end
+			if wasKeyPressed(38) then SS.move(x, y-step) end
+			if wasKeyPressed(40) then SS.move(x, y+step) end
+			if wasKeyPressed(36) then SS.move(0, 0) end
+			if wasKeyPressed(33) then SS.scroll = math.min(99, SS.scroll+cfg.ss_lines) end
+			if wasKeyPressed(34) then SS.scroll = math.max(0, SS.scroll-cfg.ss_lines) end
+		end
+	end
+	if SS.cam then SS.fly(blocked, now) end
+end
+
+
 
 do
 	local imgui                     -- mimgui; nil - меню нет
@@ -3466,6 +3789,247 @@ do
 		end
 	end
 
+	-- Drag from the initial rectangle so clamping at an edge never shifts the opposite corner.
+	function SS.dragFrame(sw, sh)
+		local mouse = imgui.GetIO().MousePos
+		local mx, my = mouse.x, mouse.y
+		if not imgui.IsMouseDown(0) then
+			if SS.drag then SS.drag = nil; saveConfig() end
+			return
+		end
+		if imgui.IsMouseClicked(0) then
+			local x,y,w,h = SS.bounds(sw,sh)
+			local function edge(p,a,b)
+				if math.abs(p-a) <= 14 then return -1 end
+				if math.abs(p-b) <= 14 then return 1 end
+				return 0
+			end
+			local ex, ey = edge(mx,x,x+w), edge(my,y,y+h)
+			if mx >= x-14 and mx <= x+w+14 and my >= y-14 and my <= y+h+14 then
+				SS.drag = {mx=mx, my=my, x=x, y=y, w=w, h=h, ex=ex, ey=ey}
+			end
+		end
+		local d = SS.drag
+		if not d then return end
+		local function adjust(pos, size, delta, edge, limit)
+			if edge == -1 then
+				local a = math.max(0, math.min(pos+size-100, pos+delta))
+				return a, pos+size-a
+			elseif edge == 1 then
+				return pos, math.max(100, math.min(limit-pos, size+delta))
+			end
+			if d.ex ~= 0 or d.ey ~= 0 then return pos, size end
+			return math.max(0, math.min(limit-size, pos+delta)), size
+		end
+		local x,w = adjust(d.x,d.w,mx-d.mx,d.ex,sw)
+		local y,h = adjust(d.y,d.h,my-d.my,d.ey,sh)
+		setConfig("ss_frame_x",x)
+		setConfig("ss_frame_y",y)
+		setConfig("ss_width",w)
+		setConfig("ss_height",h)
+	end
+
+	-- Draw from SA-MP or the active _chat.asi room without changing either history.
+	function SS.overlay()
+		local sw, sh = getScreenResolution()
+		local v, dl = imgui.ImVec2, imgui.GetBackgroundDrawList()
+		local function drawNotice()
+			if not SS.notice or SS.pending then return end
+			local label = u8(SS.notice)
+			local px, py = math.max(0, sw-imgui.CalcTextSize(label).x-36), math.floor(sh*0.45)
+			dl:AddRectFilled(v(px,py),v(sw-8,py+36),0xe6222222)
+			dl:AddRectFilled(v(px,py),v(px+4,py+36),0xff3838b0)
+			dl:AddText(v(px+12,py+10),0xffffffff,label)
+		end
+		if not SS.frame and not SS.pending then return drawNotice() end
+		if SS.edit then SS.dragFrame(sw,sh) end
+		local fx,fy,w,h = SS.bounds(sw,sh)
+		local x = math.max(0, math.min(w-80, cfg.ss_left+cfg.ss_x))
+		local y = math.max(0, math.min(h-cfg.ss_font-1, cfg.ss_top+cfg.ss_y))
+		local rows = math.min(cfg.ss_lines, math.floor((h-y)/(cfg.ss_font+1)))
+		local messages = {}
+		local asi, oldest = SS.asiHistory()
+		local history = asi or sampGetChatString
+		local adLabel, adTag = "Объявление", "[Реклама]"
+		if asi then adLabel, adTag = u8(adLabel), u8(adTag) end
+		for i = 99-SS.scroll, oldest or 0, -1 do
+			local text, prefix, color, nick = history(i)
+			if text and text ~= "" and not text:find("[SFRP]{EBEBEB} FastSS ",1,true) then
+				local player = prefix and prefix ~= ""
+				local ooc = text:find("((",1,true) or text:find("[OOC]",1,true)
+				local ad = text:find(adLabel,1,true) or text:find(adTag,1,true)
+				if (player and cfg.ss_players == 1 or not player and cfg.ss_server == 1)
+					and (not ooc or cfg.ss_ooc == 1) and (not ad or cfg.ss_ads == 1) then
+					messages[#messages+1] = {text, player and prefix .. " " or "", color, nick}
+					if #messages >= rows then break end
+				end
+			end
+		end
+		dl:PushClipRect(v(fx,fy), v(fx+w,fy+h))
+		imgui.PushFont(menuFont)
+		local scale = cfg.ss_font/18
+		for _,m in ipairs(messages) do
+			if not asi then m[1], m[2] = u8(m[1]), u8(m[2]) end
+			local plain = (m[2] .. m[1]):gsub("{%x%x%x%x%x%x}", "")
+			scale = math.min(scale, (w-x-3)/math.max(1, imgui.CalcTextSize(plain).x))
+		end
+		y = fy+y
+		for i = #messages, 1, -1 do
+			local m = messages[i]
+			local prefix, text = m[2], m[1]
+			local pos = fx+x
+			local function part(str, rgb)
+				rgb = rgb or 0xffffff
+				for chunk, hex in (str .. "{000000}"):gmatch("(.-){(%x%x%x%x%x%x)}") do
+					if chunk ~= "" then
+						local col = 0xff000000 + rgb%256*65536 + bit.band(rgb,0xff00) + bit.band(bit.rshift(rgb,16),255)
+						dl:AddTextFontPtr(menuFont, 18*scale, v(pos+1,y+1), 0xff000000, chunk)
+						dl:AddTextFontPtr(menuFont, 18*scale, v(pos,y), col, chunk)
+						pos = pos + imgui.CalcTextSize(chunk).x * scale
+					end
+					rgb = tonumber(hex,16)
+				end
+			end
+			part(prefix, m[4])
+			part(text, m[3])
+			y = y+cfg.ss_font+1
+		end
+		imgui.PopFont()
+		dl:PopClipRect()
+		if SS.pending then SS.ready = true; return end
+
+		local right, bottom = fx+w, fy+h
+		dl:AddRectFilled(v(0,0),v(sw,fy),0x90000000)
+		dl:AddRectFilled(v(0,bottom),v(sw,sh),0x90000000)
+		dl:AddRectFilled(v(0,fy),v(fx,bottom),0x90000000)
+		dl:AddRectFilled(v(right,fy),v(sw,bottom),0x90000000)
+		dl:AddRect(v(fx,fy),v(right-1,bottom-1),0xffffffff)
+		if cfg.ss_grid == 1 then
+			for i = 1, 2 do
+				dl:AddLine(v(fx+i*w/3,fy),v(fx+i*w/3,bottom),0x70ffffff)
+				dl:AddLine(v(fx,fy+i*h/3),v(right,fy+i*h/3),0x70ffffff)
+			end
+		end
+		if SS.edit then
+			for _,cx in ipairs({fx,right}) do
+				for _,cy in ipairs({fy,bottom}) do
+					dl:AddRectFilled(v(cx-9,cy-9),v(cx+9,cy+9),0xff4444cc)
+				end
+			end
+		end
+		local hintY = bottom+24 <= sh and bottom+2 or math.max(0,fy-23)
+		local hint = u8(string.format("%dx%d %s | Alt + ЛКМ - сдвиг, углы - размер | F11 Сохранить | F2 Меню | F9 Выход",
+			w,h,cfg.ss_png == 1 and "PNG" or "JPEG"))
+		local hx = math.max(0,math.min(fx,sw-imgui.CalcTextSize(hint).x-14))
+		dl:AddRectFilled(v(hx,hintY), v(hx+imgui.CalcTextSize(hint).x+14,hintY+21), 0xd0222222)
+		dl:AddText(v(hx+6,hintY+3),0xffffffff,hint)
+		drawNotice()
+	end
+
+	function SS.settings()
+		local sw, sh = getScreenResolution()
+		local width = math.min(570,sw)
+		imgui.SetNextWindowPos(imgui.ImVec2(sw/2,sh/2), imgui.Cond.FirstUseEver, imgui.ImVec2(0.5,0.5))
+		imgui.SetNextWindowSizeConstraints(imgui.ImVec2(width,0),imgui.ImVec2(width,sh))
+		if imgui.Begin("##FastSS", SS.open, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoCollapse) then
+			imgui.PushFont(menuFont)
+			imgui.Text("FastSS")
+			imgui.PopFont()
+			imgui.SameLine(width-30)
+			if imgui.Button("X",imgui.ImVec2(20,20)) then SS.open[0] = false end
+			local x,y,w,h = SS.bounds(sw,sh)
+			imgui.TextDisabled(string.format("%dx%d   X %d   Y %d   |   %s   |   screenshots",w,h,x,y,cfg.ss_png == 1 and "PNG" or "JPEG"))
+			imgui.Separator()
+			if imgui.Button(u8(SS.frame and "К рамке" or "Открыть рамку (F9)")) then
+				if not SS.frame then SS.toggleFrame() end
+				SS.open[0] = false
+			end
+			imgui.SameLine()
+			if imgui.Button(u8("Сохранить (F11)")) then SS.shoot() end
+			imgui.SameLine()
+			if imgui.Button(u8(SS.cam and "Выключить CamHunt" or "CamHunt (F3)")) then SS.camera(not SS.cam) end
+			imgui.TextDisabled(u8("Зажмите Alt и тяните рамку левой кнопкой мыши. За углы меняйте размер."))
+			imgui.Separator()
+			local function slider(label, key, max)
+				local spec = CONFIG[key]
+				intBuf[0] = cfg[key]
+				if imgui.SliderInt(u8(label), intBuf, spec[2], max or spec[3]) then setConfig(key, intBuf[0]) end
+			end
+			local function size(w,h,label)
+				if imgui.Button(label or (w .. "x" .. h)) then
+					setConfig("ss_width",math.min(w,sw))
+					setConfig("ss_height",math.min(h,sh))
+					setConfig("ss_frame_x",0)
+					setConfig("ss_frame_y",0)
+				end
+			end
+			if imgui.BeginTabBar("##ss") then
+				if imgui.BeginTabItem(u8("Кадр")) then
+					size(800,700); imgui.SameLine(); size(1000,700); imgui.SameLine(); size(1280,720)
+					imgui.SameLine(); size(sw,sh,u8("Весь экран"))
+					slider("Ширина", "ss_width", sw)
+					slider("Высота", "ss_height", sh)
+					x,y,w,h = SS.bounds(sw,sh)
+					if x ~= cfg.ss_frame_x then setConfig("ss_frame_x",x) end
+					if y ~= cfg.ss_frame_y then setConfig("ss_frame_y",y) end
+					if sw > w then slider("Рамка X", "ss_frame_x", sw-w) end
+					if sh > h then slider("Рамка Y", "ss_frame_y", sh-h) end
+					if imgui.Button(u8("По центру")) then
+						setConfig("ss_frame_x",(sw-w)/2)
+						setConfig("ss_frame_y",(sh-h)/2)
+					end
+					configCheckbox("PNG вместо JPEG (F12)", "ss_png")
+					if cfg.ss_png == 0 then slider("Качество JPEG", "ss_quality") end
+					configCheckbox("Сетка третей", "ss_grid")
+					imgui.EndTabItem()
+				end
+				if imgui.BeginTabItem(u8("Пресеты")) then
+					for i = 1, 3 do
+						local id = "ss" .. i .. "_"
+						if imgui.Button(u8("Применить " .. i)) then
+							for key in pairs(SS.profile) do setConfig("ss_" .. key, cfg[id .. key]) end
+						end
+						imgui.SameLine()
+						if imgui.Button(u8("Записать " .. i)) then
+							for key in pairs(SS.profile) do setConfig(id .. key, cfg["ss_" .. key]) end
+						end
+						imgui.SameLine()
+						imgui.Text(string.format("%dx%d  %s",cfg[id.."width"],cfg[id.."height"],cfg[id.."png"] == 1 and "PNG" or "JPEG"))
+					end
+					imgui.Separator()
+					imgui.EndTabItem()
+				end
+				if imgui.BeginTabItem(u8("Чат SA-MP")) then
+					slider("Размер текста", "ss_font")
+					slider("Отступ слева", "ss_left")
+					slider("Отступ сверху", "ss_top")
+					slider("Сдвиг X", "ss_x", math.min(sw,cfg.ss_width))
+					slider("Сдвиг Y", "ss_y", math.min(sh,cfg.ss_height))
+					slider("Шаг стрелок", "ss_step")
+					slider("Строк", "ss_lines")
+					if imgui.Button(u8("Сбросить сдвиг (Home)")) then SS.move(0,0) end
+					imgui.TextDisabled(u8("Стрелки двигают чат. PgUp и PgDn листают историю."))
+					configCheckbox("Игроки", "ss_players")
+					configCheckbox("Сервер и клиент", "ss_server")
+					configCheckbox("Показывать (( ... )) и [OOC]", "ss_ooc")
+					configCheckbox("Показывать объявления и рекламу", "ss_ads")
+					imgui.EndTabItem()
+				end
+				if imgui.BeginTabItem("CamHunt") then
+					configCheckbox("Включать с рамкой", "ss_auto")
+					slider("Скорость", "ss_speed")
+					slider("Чувствительность", "ss_sensitivity")
+					imgui.Text(u8("F3 - камера, P - фиксация, мышь - обзор"))
+					imgui.Text(u8("I / K - вперёд и назад, J / L - в стороны, O / U - вверх и вниз"))
+					imgui.EndTabItem()
+				end
+				imgui.EndTabBar()
+			end
+		end
+		imgui.End()
+		if cfgDirtyAt then saveConfig() end
+	end
+
 	local function drawMenu()
 		local w, h = getScreenResolution()
 		imgui.SetNextWindowPos(imgui.ImVec2(w / 2, h / 2), imgui.Cond.FirstUseEver, imgui.ImVec2(0.5, 0.5))
@@ -3495,6 +4059,9 @@ do
 			end
 		end
 
+		if imgui.Button(u8("FastSS Снимки и камера (F2)"), imgui.ImVec2(-1, 0)) then
+			menuOpen[0], SS.open[0] = false, true
+		end
 		local open = imgui.TreeNodeFlags.DefaultOpen
 		if imgui.CollapsingHeader(u8("Снег"), open) then
 			for mode = SNOW_OFF, SNOW_ALWAYS do
@@ -3712,7 +4279,18 @@ do
 			local fonts = imgui.GetIO().Fonts
 			menuFont = fonts:AddFontFromFileTTF(getFolderPath(0x14) .. "\\trebucbd.ttf", 18, nil, fonts:GetGlyphRangesCyrillic())
 		end)
+		SS.open = imgui.new.bool(false)
+		local overlay
+		overlay = imgui.OnFrame(function()
+			if SS.notice and localClock() >= SS.untilTime then SS.notice = nil end
+			overlay.HideCursor, overlay.LockPlayer = not SS.edit, not not SS.edit
+			return SS.frame or SS.pending ~= nil or SS.notice ~= nil
+		end, SS.overlay)
+		overlay.HideCursor = true
 		imgui.OnFrame(function() return menuOpen[0] end, drawMenu)
+		imgui.OnFrame(function() return SS.open[0] end, SS.settings)
+		-- Registered after mimgui so the filtered chat is already in the back buffer.
+		addEventHandler("onD3DPresent", SS.present)
 	end
 
 	function toggleMenu()
@@ -3720,6 +4298,7 @@ do
 			chat("Меню недоступно: установите " .. hl("mimgui") .. " в moonloader/lib.")
 			return
 		end
+		SS.open[0] = false
 		menuOpen[0] = not menuOpen[0]
 	end
 end
@@ -3739,6 +4318,7 @@ local function toggleTracers()
 end
 
 local function resetSession()
+	SS.reset()
 	serverFeatures = 0
 	sentTyping = false
 	typing = {}
@@ -3752,6 +4332,10 @@ local function resetSession()
 	if tracersCommand then
 		sampUnregisterChatCommand("tracers")
 		tracersCommand = false
+	end
+	if SS.command then
+		sampUnregisterChatCommand("hudedit")
+		SS.command = nil
 	end
 	if menuCommand then
 		sampUnregisterChatCommand("sfrp")
@@ -3776,6 +4360,9 @@ local function handlePacket(bs)
 		-- Снег и меню - тоже только на сервере с поддержкой (на чужом скрипт ничего не рисует)
 		if serverFeatures ~= 0 and not menuCommand then
 			menuCommand = sampRegisterChatCommand("sfrp", toggleMenu)
+			if not sampIsChatCommandDefined("hudedit") then
+				SS.command = sampRegisterChatCommand("hudedit", toggleMenu)
+			end
 		end
 
 	elseif id == ID_TYPING then
@@ -3909,6 +4496,7 @@ end
 -- Скрипт выгружается (ошибка, Ctrl+R, выход) - возвращаем машинам исходный handling
 function onScriptTerminate(script, quitGame)
 	if script == thisScript() and not quitGame then
+		SS.reset()
 		Skins.vehicles.reset()
 		detachAll()
 		clearTint()
@@ -3985,6 +4573,7 @@ function main()
 			-- переподключение внутри такой паузы не замечалось вовсе - отсюда и InitGame.
 			local connected = sampGetGamestate() == 3
 			if wasConnected and not connected then
+				SS.reset()
 				detachAll()
 				clearTint()
 			end
@@ -4007,6 +4596,13 @@ function main()
 				return
 			end
 
+			if serverFeatures ~= 0 then
+				local okSS, errSS = pcall(SS.tick, now)
+				if not okSS then
+					SS.reset()
+					log("FastSS: %s", tostring(errSS))
+				end
+			end
 			if not versionChecked and cfg.check_updates == 1 and now - started >= VERSION_CHECK_DELAY then
 				versionChecked = true
 				checkVersion()
