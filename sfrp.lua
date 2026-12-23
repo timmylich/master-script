@@ -125,15 +125,24 @@ local function sendHello()
 	end)
 end
 
--- Сообщения в чат: "[SFRP]" и выделенное - голубым, остальное - светлым
-local CHAT_ACCENT = 0x68A8BA
+-- BW-P, assets/tokens/tokens.json. RGB для SA-MP, в mimgui переводим при инициализации.
+local UI = {
+	bg = 0x161616, panel = 0x1E1E1E, field = 0x212121, raised = 0x262626,
+	line = 0x2C2C2C, strong = 0x3A3A3A, off = 0x424242, faint = 0x737373,
+	text = 0xFFFFFF, body = 0xE8E8E8, muted = 0xA3A3A3, primaryHover = 0xFFF4E5,
+	accent = 0xF8A42A, hover = 0xFFB94F, press = 0xE08F17, soft = 0xFFC873,
+	success = 0x96C23A, danger = 0xD32F36, dangerHover = 0xB91C1C,
+}
+UI.highlight = string.format("{%06X}", UI.accent)
+UI.normal = string.format("{%06X}", UI.body)
+UI.prefix = "[BW-P]" .. UI.normal .. " "
 
 local function hl(s)
-	return "{68A8BA}" .. s .. "{EBEBEB}"
+	return UI.highlight .. s .. UI.normal
 end
 
 local function chat(text)
-	sampAddChatMessage("[SFRP]{EBEBEB} " .. text, CHAT_ACCENT)
+	sampAddChatMessage(UI.prefix .. text, UI.accent)
 end
 
 ------------------------------------------------------------------------------------------
@@ -237,14 +246,14 @@ local function drawKeyboard(right, cy)
 	local w, h = 15, 10
 	local l, t = right - w, cy - h / 2
 
-	renderDrawBox(l - 1, t - 1, w + 2, h + 2, 0xFF000000)
-	renderDrawBox(l, t, w, h, 0xFFE0E0E0)
+	renderDrawBox(l - 1, t - 1, w + 2, h + 2, 0xFF000000 + UI.bg)
+	renderDrawBox(l, t, w, h, 0xFF000000 + UI.body)
 	for row = 0, 1 do
 		for i = 0, 4 do
-			renderDrawBox(l + 1 + i * 3, t + 1 + row * 3, 2, 2, 0xFF202020)
+			renderDrawBox(l + 1 + i * 3, t + 1 + row * 3, 2, 2, 0xFF000000 + UI.field)
 		end
 	end
-	renderDrawBox(l + 4, t + 7, 7, 2, 0xFF202020)
+	renderDrawBox(l + 4, t + 7, 7, 2, 0xFF000000 + UI.field)
 end
 
 local function updateTyping()
@@ -290,7 +299,7 @@ end
 
 -- bullet sync hitType: 0 - мимо, 1 - игрок, 2 - транспорт, 3 - объект, 4 - объект игрока
 local TRACER_COLOR_KEYS = { [0] = "tracer_c0", [1] = "tracer_c1", [2] = "tracer_c2", [3] = "tracer_c3", [4] = "tracer_c3" }
-local TRACER_TEXT = 0xFFFFFFFF
+local TRACER_TEXT = 0xFF000000 + UI.text
 
 local tracersEnabled = false
 local tracers = {}
@@ -1315,6 +1324,54 @@ local function readFile(path)
 	return text
 end
 
+-- Необязательные файлы для установки одним sfrp.lua. У загруженного меню
+-- атлас уже собран: новые шрифты подхватятся при следующем запуске.
+UI.fontDir = getWorkingDirectory() .. "\\resource\\sfrp\\fonts\\"
+UI.files = {
+	["Manrope-Medium.ttf"] = "bb7d84661f1b158f7f6bf55b7379d9dc604450577324d3f388cdc82ec1901154",
+	["Manrope-Bold.ttf"] = "f364619d422da7a1f6932530d7d85427086f752d3e68c4bedb497380c7ce7966",
+	["Manrope-OFL.txt"] = "58172e0c0fac2cda8a37b348164bb55e44b0e69051e557e92b1d3f6910141f7b",
+}
+
+function UI.verified(path, name)
+	local file = io.open(path, "rb")
+	if not file then return false end
+	local data = file:read(128 * 1024 + 1)
+	file:close()
+	if not data or #data > 128 * 1024 then return false end
+	if name == "Manrope-OFL.txt" then data = data:gsub("\r\n", "\n") end
+	local ok, crypt = pcall(ffi.load, "crypt32")
+	local digest, size = ffi.new("uint8_t[32]"), ffi.new("unsigned long[1]", 32)
+	if not ok or crypt.CryptHashCertificate(0, 0x800c, 0, data, #data, digest, size) == 0 then return false end
+	local hex = ffi.string(digest, 32):gsub(".", function(c) return string.format("%02x", c:byte()) end)
+	return hex == UI.files[name]
+end
+
+function UI.updateFonts()
+	if UI.checkedFonts then return end
+	UI.checkedFonts = true
+	local prepared = false
+	local url = SCRIPT_URL:gsub("sfrp%.lua$", "resource/sfrp/fonts/")
+	for name in pairs(UI.files) do
+		local path = UI.fontDir .. name
+		if not doesFileExist(path) then
+			if not prepared then
+				createDirectory(getWorkingDirectory() .. "\\resource")
+				createDirectory(getWorkingDirectory() .. "\\resource\\sfrp")
+				createDirectory(UI.fontDir)
+				prepared = true
+			end
+			local tmp = path .. ".part"
+			os.remove(tmp)
+			downloadUrlToFile(url .. name, tmp, function(_, status)
+				if status == dlstatus.STATUS_ENDDOWNLOADDATA then
+					if UI.verified(tmp, name) then os.rename(tmp, path) else os.remove(tmp) end
+				end
+			end)
+		end
+	end
+end
+
 local function checkVersion()
 	local path = os.getenv("TEMP") .. "\\sfrp-version.txt"
 	os.remove(path)
@@ -1331,6 +1388,7 @@ local function checkVersion()
 			updateVersion = latest
 		else
 			updateChecked = true
+			if latest == VERSION and serverFeatures ~= 0 then UI.updateFonts() end
 		end
 	end)
 end
@@ -1820,9 +1878,9 @@ do
 
 	local function prompt()
 		prompted = true
-		local text = string.format("{FFFFFF}На сервере есть {68A8BA}%d{FFFFFF} загруженных скинов игроков (у вас скачано %d).\nСкачать недостающие: {68A8BA}%.1f МБ{FFFFFF}.\n\nБез них вместо таких скинов вы увидите обычные скины GTA.\nВ {68A8BA}/sfrp{FFFFFF} -> Скины игроков можно выбрать: скачивать все, только те,\nчто надеты рядом, или выключить скины совсем.",
+		local text = string.format(UI.normal .. "На сервере есть " .. hl("%d") .. " загруженных скинов игроков (у вас скачано %d).\nСкачать недостающие: " .. hl("%.1f МБ") .. ".\n\nБез них вместо таких скинов вы увидите обычные скины GTA.\nВ " .. hl("/sfrp") .. " -> Скины игроков можно выбрать: скачивать все, только те,\nчто надеты рядом, или выключить скины совсем.",
 			Skins.total, Skins.have, Skins.missingBytes / 1048576)
-		sampShowDialog(DIALOG_ID, "{68A8BA}Скины игроков", text, "Скачать", "Позже", 0)
+		sampShowDialog(DIALOG_ID, UI.highlight .. "Скины игроков", text, "Скачать", "Позже", 0)
 		Skins.dialogOpen = true
 	end
 
@@ -2996,7 +3054,7 @@ do
 				end
 			elseif mode == SKINS_ASK and missing > 0 and not prompted and not sampIsDialogActive() and not sampIsChatInputActive() then
 				prompted, dialogOpen = true, true
-				sampShowDialog(dialog, "{68A8BA}Транспорт игроков", string.format("Скачать недостающие модели транспорта (%.1f МБ)?", missing/1048576), "Скачать", "Позже", 0)
+				sampShowDialog(dialog, UI.highlight .. "Транспорт игроков", string.format(UI.normal .. "Скачать недостающие модели транспорта (" .. hl("%.1f МБ") .. ")?", missing/1048576), "Скачать", "Позже", 0)
 			end
 		end
 
@@ -3357,7 +3415,7 @@ do
 			for _, e in ipairs(maps.list) do
 				bytes = bytes + e.bytes
 			end
-			sampShowDialog(DIALOG_ID, "{68A8BA}Маппинг игроков", string.format("{FFFFFF}На сервере есть маппинг игроков: замена моделей и текстур карты.\nПаков: {68A8BA}%d{FFFFFF}, всего {68A8BA}%.1f МБ{FFFFFF}. Скачать и показывать?\n\nОтдельные паки включаются и выключаются в {68A8BA}/sfrp{FFFFFF} -> Маппинг игроков.",
+			sampShowDialog(DIALOG_ID, UI.highlight .. "Маппинг игроков", string.format(UI.normal .. "На сервере есть маппинг игроков: замена моделей и текстур карты.\nПаков: " .. hl("%d") .. ", всего " .. hl("%.1f МБ") .. ". Скачать и показывать?\n\nОтдельные паки включаются и выключаются в " .. hl("/sfrp") .. " -> Маппинг игроков.",
 				#maps.list, bytes / 1048576), "Скачать", "Нет", 0)
 		end
 
@@ -3383,15 +3441,16 @@ do
 end
 
 ------------------------------------------------------------------------------------------
--- Меню /sfrp (mimgui; без него команда пишет в чат, что меню нет). Стиль - как у таблицы
--- игроков nyt_scoreboard. Строки ImGui - UTF-8, а скрипт в CP1251: перевод через u8().
+-- Меню /sfrp (mimgui; без него команда пишет в чат, что меню нет).
+-- Строки ImGui - UTF-8, а скрипт в CP1251: перевод через u8().
 ------------------------------------------------------------------------------------------
 
 -- Вне блока - только то, что нужно остальному скрипту (у Lua не больше 200 локальных на файл)
 local SS = {
+	paint = {}, -- цвета рамки и подсказок ImDrawList, отдельно от чата
 	profile = {
 		width = {800, 100, 8192}, height = {700, 100, 8192},
-		frame_x = {0, 0, 8192}, frame_y = {0, 0, 8192}, font = {18, 12, 30},
+		frame_x = {0, 0, 8192}, frame_y = {0, 0, 8192}, font = {18, 12, 30}, custom_font = {0, 0, 1},
 		left = {7, 0, 300}, top = {7, 0, 300}, x = {0, -300, 8192}, y = {0, -300, 8192},
 		png = {0, 0, 1}, quality = {90, 1, 100}, lines = {10, 1, 30},
 		players = {1, 0, 1}, server = {1, 0, 1}, ooc = {1, 0, 1}, ads = {1, 0, 1},
@@ -3417,6 +3476,18 @@ local menuOpen, initMenu, toggleMenu
 -- Resolve MSAA before readback. GDI+ encodes the selected rectangle with
 -- the original row stride, so neither a desktop capture nor a rescale is needed.
 ffi.cdef[[
+	typedef struct { uint32_t flags; float advance,x0,y0,x1,y1,u0,v0,u1,v1; } SSGlyph;
+	void* __stdcall CreateCompatibleDC(void*);
+	void* __stdcall CreateDIBSection(void*,const void*,unsigned,void*,void*,unsigned);
+	void* __stdcall CreateFontA(int,int,int,int,int,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,const char*);
+	void* __stdcall SelectObject(void*,void*);
+	int __stdcall SetBkMode(void*,int);
+	unsigned __stdcall SetTextColor(void*,unsigned);
+	int __stdcall GetTextExtentPoint32W(void*,const uint16_t*,int,int*);
+	int __stdcall TextOutW(void*,int,int,const uint16_t*,int);
+	int __stdcall GdiFlush(void);
+	int __stdcall DeleteObject(void*);
+	int __stdcall DeleteDC(void*);
 	typedef struct { unsigned format, type, usage, pool, samples, quality, width, height; } SSDesc;
 	typedef struct { int pitch; unsigned char* pixels; } SSRect;
 	typedef struct { unsigned int version; void *callback; int thread, codecs; } SSStartup;
@@ -3600,7 +3671,211 @@ function SS.asiHistory()
 		local prefix, hex, body = text:match("^([%w_%.%[%]%(%)%$@=%-]+:) {(%x%x%x%x%x%x)}(.*)$")
 		if prefix then return body, prefix, tonumber(hex,16), color end
 		return text, "", color
-	end, math.max(0, 100-lines)
+	end, math.max(0, 100-lines), base
+end
+
+-- The two ImGui builds have different ImFont layouts. Borrow only the live
+-- DX9 texture and glyph quads, never pass a plugin font to mimgui or retain
+-- any pointers across frames (device reset, font change, plugin unload).
+function SS.asiFont(base)
+	local read = memory.getuint32
+	if not isMemoryOk(base+0x2B6A4,4) or read(base+0x2B6A4) ~= base+0x115254 then return end
+	local ctx = read(base+0x115254)
+	if not isMemoryOk(ctx,0x90) then return end
+	local atlas = read(ctx+0x8C)
+	if not isMemoryOk(atlas,0x40) or read(atlas+0x34) < 2 then return end
+	local texture, fonts = read(atlas+4), read(atlas+0x3C)
+	if not isMemoryOk(texture,4) or not isMemoryOk(fonts,8) then return end
+
+	-- FindGlyph (+67DB0) uses 32-bit indices, 40 bytes per glyph.
+	local function lookup(font)
+		if not isMemoryOk(font,0x34) or read(font+0x30) ~= atlas then return end
+		local n, index = read(font+0x14), read(font+0x1C)
+		local count, data = read(font+0x20), read(font+0x28)
+		if n < 128 or n > 0x110000 or count < 1 or count > 0x110000
+			or not isMemoryOk(index,n*4) or not isMemoryOk(data,count*40) then return end
+		index = ffi.cast("const uint32_t*", index)
+		data = ffi.cast("const SSGlyph*", data)
+		return function(code)
+			local i = code < n and index[code] or count
+			if i < count then return data[i] end
+		end
+	end
+	local fill, stroke = lookup(read(fonts)), lookup(read(fonts+4))
+	local size = fill and memory.getfloat(read(fonts)+0x10)
+	local step = memory.getfloat(base+0x1151AC)
+	if not (fill and stroke and size >= 10 and size <= 72 and step >= size and step <= size+8) then return end
+	return {texture=ffi.cast("void*",texture), fill=fill, stroke=stroke, size=size, step=step}
+end
+
+-- SA-MP 0.3.7 CFonts::Reset (+67200) uses a positive GDI cell height,
+-- ANTIALIASED_QUALITY, and bold unless fontweight is 1. /fontsize changes
+-- the live CChat height even before the settings are written to disk.
+function SS.nativeStyle(sw)
+	local live
+	local chat = sampGetChatInfoPtr and tonumber(sampGetChatInfoPtr())
+	if chat and isMemoryOk(chat,0x63EA) then
+		local h = memory.getuint32(chat+0x63E2)
+		if h >= 8 and h <= 48 then live = h end
+	end
+	if SS.native and SS.native.live == live and SS.native.sw == sw then return SS.native end
+	local face, weight, delta = "Arial", 700, 0
+	local file = io.open(getFolderPath(5) .. "\\GTA San Andreas User Files\\SAMP\\sa-mp.cfg", "r")
+	if file then
+		for line in file:lines() do
+			local key, value = line:match("^%s*(%w+)%s*=%s*(.-)%s*$")
+			if key == "fontface" and value ~= "" then face = value
+			elseif key == "fontweight" and tonumber(value) == 1 then weight = 400
+			elseif key == "fontsize" then delta = math.max(-3, math.min(5, tonumber(value) or 0)) end
+		end
+		file:close()
+	end
+	local height = live or (sw < 1024 and 14 or sw < 1400 and 16 or sw < 1600 and 18 or 20) + 2*math.floor(delta)
+	return {sw=sw, live=live, size=height, step=height+1, face=face, weight=weight, hd=sw > 1280}
+end
+
+-- Rasterize the complete Windows-1251 repertoire into one managed texture.
+-- The lower half holds SA-MP's four/eight black outline offsets (+638A0).
+-- This keeps the background draw list below its 16-bit index limit.
+function SS.makeFont(style, imgui)
+	local gdi = ffi.load("gdi32")
+	local size = style.size
+	local cell = size <= 24 and 32 or 64
+	local w, h = cell*16, cell*32
+	local pixels = ffi.new("uint32_t*[1]")
+	local info = ffi.new("int[10]", 40, w, -h, 0x200001)
+	local dc = gdi.CreateCompatibleDC(nil)
+	if dc == nil then return end
+	local bitmap = gdi.CreateDIBSection(dc,info,0,pixels,nil,0)
+	local font = gdi.CreateFontA(size,0,0,0,style.weight,0,0,0,1,0,0,4,0,style.face)
+	local glyphs, outlines = {}, {}
+	if bitmap ~= nil and font ~= nil then
+		local oldFont = gdi.SelectObject(dc,font)
+		local oldBitmap = gdi.SelectObject(dc,bitmap)
+		gdi.SetBkMode(dc,1)
+		gdi.SetTextColor(dc,0xffffff)
+		local offsets = style.hd and {{0,-2},{-1,-1},{1,-1},{0,2},{-1,1},{1,1},{-2,0},{2,0}}
+			or {{0,-1},{0,1},{-1,0},{1,0}}
+		local ch, extent = ffi.new("uint16_t[1]"), ffi.new("int[2]")
+		for b = 32, 255 do
+			local x, y = b%16*cell, math.floor(b/16)*cell
+			ffi.C.MultiByteToWideChar(1251,0,string.char(b),1,ch,1)
+			gdi.GetTextExtentPoint32W(dc,ch,1,extent)
+			local width = math.min(cell,extent[0]+8)
+			local function quad(top)
+				return {advance=extent[0], x0=-4, y0=-4, x1=width-4, y1=size+4,
+					u0=x/w, v0=top/h, u1=(x+width)/w, v1=(top+size+8)/h}
+			end
+			glyphs[ch[0]], outlines[ch[0]] = quad(y), quad(y+h/2)
+			gdi.TextOutW(dc,x+4,y+4,ch,1)
+			for _,offset in ipairs(offsets) do
+				gdi.TextOutW(dc,x+4+offset[1],y+4+h/2+offset[2],ch,1)
+			end
+		end
+		gdi.GdiFlush()
+		gdi.SelectObject(dc,oldBitmap)
+		gdi.SelectObject(dc,oldFont)
+	end
+	if font ~= nil then gdi.DeleteObject(font) end
+	gdi.DeleteDC(dc)
+	if bitmap == nil then return end
+	-- Uncompressed top-down BGRA TGA. mimgui owns and releases the texture.
+	local tga = ffi.new("uint8_t[?]",18+w*h*4)
+	tga[2], tga[13], tga[15], tga[16], tga[17] = 2, w/256, h/256, 32, 0x28
+	local out = ffi.cast("uint32_t*",tga+18)
+	for i = 0, w*h-1 do out[i] = bit.bor(0xffffff,bit.lshift(pixels[0][i],24)) end
+	gdi.DeleteObject(bitmap)
+	if not glyphs[63] then return end
+	style.texture = imgui.CreateTextureFromFileInMemory(tga,ffi.sizeof(tga))
+	style.fill = function(code) return glyphs[code] or glyphs[63] end
+	style.stroke = function(code) return outlines[code] or outlines[63] end
+	return style
+end
+
+-- Decode only after filtering. ASI strings are already UTF-8, while the
+-- native SA-MP buffer contains CP1251 (including 0x95 for the bullet).
+function SS.wrap(font, codepage, width, text, prefix, color, nick)
+	local codes, colors, advances = {}, {}, {}
+	local wide = ffi.new("uint16_t[?]", #text+#prefix+1)
+	local function part(str,rgb)
+		rgb = rgb or 0xffffff
+		for chunk, hex in (str .. "{000000}"):gmatch("(.-){(%x%x%x%x%x%x)}") do
+			if chunk ~= "" then
+				local col = 0xff000000 + rgb%256*65536 + bit.band(rgb,0xff00) + bit.band(bit.rshift(rgb,16),255)
+				local n = ffi.C.MultiByteToWideChar(codepage,0,chunk,#chunk,wide,#chunk)
+				local i = 0
+				while i < n do
+					local code = wide[i]
+					i = i+1
+					if code >= 0xD800 and code < 0xDC00 and i < n then
+						code = 0x10000+(code-0xD800)*1024+wide[i]-0xDC00
+						i = i+1
+					end
+					if code ~= 13 then
+						local glyph = font.fill(code) or font.fill(63)
+						local j = #codes+1
+						codes[j], colors[j], advances[j] = code, col, glyph and glyph.advance or 0
+					end
+				end
+			end
+			rgb = tonumber(hex,16)
+		end
+	end
+	if prefix ~= "" then
+		part(prefix,nick)
+		-- CChat leaves five pixels after the nick; ASI stores a real space.
+		if codepage == 1251 then advances[#codes] = 5 end
+	end
+	part(text,color)
+
+	local lines, start = {}, 1
+	while start <= #codes do
+		local i, used, space = start, 0
+		while i <= #codes and codes[i] ~= 10 do
+			if codes[i] == 32 then space = i end
+			if i > start and used+advances[i] > width then break end
+			used, i = used+advances[i], i+1
+		end
+		local last = i-1
+		if codes[i] == 10 then
+			i = i+1
+		elseif i <= #codes and space and space > start then
+			last, i = space-1, space+1
+			while codes[i] == 32 do i = i+1 end
+		end
+		lines[#lines+1] = {first=start, last=last, codes=codes, colors=colors, advances=advances}
+		start = i
+	end
+	return lines
+end
+
+function SS.drawChat(dl, v, font, lines, x, y, scale)
+	local a, b, uv, uv2 = v(0,0), v(0,0), v(0,0), v(0,0)
+	dl:PushTextureID(font.texture)
+	for i = #lines, 1, -1 do
+		local line = lines[i]
+		-- Compensate for float32 rounding of fractional steps (e.g. 21+21/18).
+		local top = math.floor(y+(#lines-i)*font.step*scale+0.0001)
+		-- Reserve room for frame decorations and hints on 16-bit mimgui.
+		if dl.VtxBuffer.Size + (line.last-line.first+1)*8 > 63000 then break end
+		for pass = SS.mode == 1 and 2 or 1, 2 do
+			local lookup, pos = pass == 1 and font.stroke or font.fill, x
+			for j = line.first, line.last do
+				local code = line.codes[j]
+				local g = lookup(code) or lookup(63)
+				if code ~= 32 and g and g.x1 > g.x0 and g.y1 > g.y0 then
+					local col = pass == 1 and 0xff000000 or line.colors[j]
+					if pass == 2 and g.flags and bit.band(g.flags,1) ~= 0 then col = 0xffffffff end
+					a.x, a.y = pos+g.x0*scale, top+g.y0*scale
+					b.x, b.y = pos+g.x1*scale, top+g.y1*scale
+					uv.x, uv.y, uv2.x, uv2.y = g.u0, g.v0, g.u1, g.v1
+					dl:AddImage(font.texture,a,b,uv,uv2,col)
+				end
+				pos = pos+line.advances[j]*scale
+			end
+		end
+	end
+	dl:PopTextureID()
 end
 
 function SS.syncChat()
@@ -3618,8 +3893,8 @@ function SS.stopDrag()
 	SS.drag, SS.edit = nil, false
 end
 
-function SS.notify(text)
-	SS.notice, SS.untilTime = text, localClock() + 3
+function SS.notify(text, success)
+	SS.notice, SS.untilTime, SS.success = text, localClock() + 4, success
 end
 
 function SS.toggleFrame()
@@ -3659,13 +3934,13 @@ function SS.present()
 	SS.pending = nil
 	SS.syncChat()
 	if not ok then log("FastSS: %s", tostring(err)) end
-	SS.notify(ok and "Сохранено в screenshots\\" .. SS.last or "FastSS Не удалось сделать снимок.")
+	SS.notify(ok and "Сохранено в screenshots\\" .. SS.last or "FastSS Не удалось сделать снимок.", ok)
 end
 
 function SS.move(x, y)
 	local w,h = getScreenResolution()
 	setConfig("ss_x", math.max(-cfg.ss_left, math.min(math.min(w,cfg.ss_width)-80-cfg.ss_left, x)))
-	setConfig("ss_y", math.max(-cfg.ss_top, math.min(math.min(h,cfg.ss_height)-cfg.ss_font-1-cfg.ss_top, y)))
+	setConfig("ss_y", math.max(-cfg.ss_top, math.min(math.min(h,cfg.ss_height)-(SS.lineHeight or 22)-cfg.ss_top, y)))
 	saveConfig()
 end
 
@@ -3719,11 +3994,11 @@ do
 	-- Буферы виджетов, общие для всех полей: значение из cfg кладём прямо перед виджетом
 	local boolBuf, intBuf, floatBuf, colorBuf
 
-	local MENU_WIDTH = 320
-
 	local function u8(s)
 		return (s:gsub("[\128-\255]", function(c)
 			local b = c:byte()
+			if b == 0x97 then return "\226\128\148" end -- —
+			if b == 0xB9 then return "\226\132\150" end -- №
 			local code = b >= 0xC0 and b - 0xC0 + 0x410 or b == 0xA8 and 0x401 or b == 0xB8 and 0x451 or nil
 			if not code then
 				return "?"
@@ -3732,6 +4007,182 @@ do
 		end))
 	end
 	assert(u8("\192\255\168\184") == "\208\144\209\143\208\129\209\145") -- АяЁё
+
+	-- Один стиль для меню, FastSS, всплывающих подсказок и редактора цветов.
+	local function applyMenuStyle()
+		local style, v = imgui.GetStyle(), imgui.ImVec2
+		style.WindowPadding, style.FramePadding = v(20,20), v(12,8)
+		style.ItemSpacing, style.ItemInnerSpacing = v(8,8), v(8,4)
+		style.WindowRounding, style.ChildRounding, style.PopupRounding = 16, 12, 12
+		style.FrameRounding, style.TabRounding, style.GrabRounding = 9, 6, 4
+		style.WindowBorderSize, style.ChildBorderSize, style.PopupBorderSize = 1, 1, 1
+		style.FrameBorderSize, style.GrabMinSize, style.IndentSpacing = 1, 12, 16
+		style.ScrollbarSize, style.ScrollbarRounding = 12, 6
+		style.ButtonTextAlign = v(0.5,0.5)
+
+		local function color(rgb, alpha)
+			return imgui.ImVec4(bit.rshift(rgb,16)/255, bit.band(bit.rshift(rgb,8),255)/255, bit.band(rgb,255)/255, alpha or 1)
+		end
+		local c = {}
+		for name, rgb in pairs(UI) do
+			if type(rgb) == "number" then c[name] = color(rgb) end
+		end
+		UI.colors = c
+		c.clear, c.scrim = color(UI.bg,0), color(UI.bg,0.92)
+		c.tint, c.selected = color(UI.accent,0.14), color(UI.accent,0.24)
+		-- mimgui 1.7: строки списков и пресетов используют Header и Separator.
+		local roles = {
+			Text = c.text, TextDisabled = c.muted, WindowBg = c.scrim, ChildBg = c.panel,
+			PopupBg = c.panel, Border = c.line, BorderShadow = c.clear,
+			FrameBg = c.field, FrameBgHovered = c.raised, FrameBgActive = c.strong,
+			TitleBg = c.panel, TitleBgActive = c.raised, TitleBgCollapsed = c.panel, MenuBarBg = c.panel,
+			ScrollbarBg = c.bg, ScrollbarGrab = c.strong, ScrollbarGrabHovered = c.faint, ScrollbarGrabActive = c.muted,
+			CheckMark = c.accent, SliderGrab = c.accent, SliderGrabActive = c.hover,
+			Button = c.field, ButtonHovered = c.line, ButtonActive = c.strong,
+			Header = c.panel, HeaderHovered = c.tint, HeaderActive = c.selected,
+			Separator = c.line, SeparatorHovered = c.hover, SeparatorActive = c.accent,
+			ResizeGrip = c.strong, ResizeGripHovered = c.hover, ResizeGripActive = c.accent,
+			Tab = c.panel, TabHovered = c.tint, TabActive = c.raised,
+			TabUnfocused = c.panel, TabUnfocusedActive = c.raised,
+			PlotLines = c.muted, PlotLinesHovered = c.text, PlotHistogram = c.accent, PlotHistogramHovered = c.hover,
+			TextSelectedBg = c.selected, DragDropTarget = c.accent, NavHighlight = c.accent,
+			NavWindowingHighlight = c.text, NavWindowingDimBg = c.scrim, ModalWindowDimBg = color(UI.bg,0.6),
+		}
+		for role, value in pairs(roles) do style.Colors[imgui.Col[role]] = value end
+		local pack = imgui.GetColorU32Vec4
+		UI.packedAccent = pack(c.accent)
+		SS.paint = {
+			panel = pack(c.panel), text = pack(c.text), accent = UI.packedAccent,
+			shade = pack(color(UI.bg,0.6)), grid = pack(color(UI.text,0.45)),
+			success = pack(c.success), failure = pack(c.danger),
+		}
+
+		local io = imgui.GetIO()
+		-- В стандартном наборе Cyrillic нет длинного тире и знака номера.
+		local fonts, builder = io.Fonts, imgui.ImFontGlyphRangesBuilder()
+		builder:AddRanges(fonts:GetGlyphRangesCyrillic())
+		builder:AddText("\226\128\147\226\128\148\226\128\166\226\132\150") -- – — … №
+		UI.glyphs = imgui.ImVector_ImWchar()
+		builder:BuildRanges(UI.glyphs)
+		local ranges = UI.glyphs[0].Data
+		local function manrope(name, size)
+			local path = UI.fontDir .. name
+			if not UI.verified(path, name) then return end
+			local font = fonts:AddFontFromFileTTF(path, size, nil, ranges)
+			if font ~= nil then return font end
+		end
+		local body = manrope("Manrope-Medium.ttf",18)
+		if body then io.FontDefault = body end
+		menuFont = manrope("Manrope-Bold.ttf",24) or fonts:AddFontFromFileTTF(getFolderPath(0x14) .. "\\trebucbd.ttf",24,nil,ranges)
+		UI.sectionFont = manrope("Manrope-Bold.ttf",18) or fonts:AddFontFromFileTTF(getFolderPath(0x14) .. "\\trebucbd.ttf",18,nil,ranges)
+		UI.buttons = {
+			primary = {c.text, c.primaryHover, c.body, c.bg},
+			accent = {c.accent, c.hover, c.press, c.bg},
+			remove = {c.field, c.danger, c.dangerHover, c.text},
+			busy = {c.panel, c.panel, c.panel, c.muted},
+		}
+	end
+
+	function UI.button(label, kind, width)
+		local colors = UI.buttons[kind]
+		if colors then
+			imgui.PushStyleColor(imgui.Col.Button, colors[1])
+			imgui.PushStyleColor(imgui.Col.ButtonHovered, colors[2])
+			imgui.PushStyleColor(imgui.Col.ButtonActive, colors[3])
+			imgui.PushStyleColor(imgui.Col.Text, colors[4])
+		end
+		imgui.PushFont(UI.sectionFont)
+		imgui.PushStyleVarFloat(imgui.StyleVar.FrameBorderSize,colors and 0 or 1)
+		local clicked = imgui.Button(u8(label), imgui.ImVec2(width or 0,36))
+		imgui.PopStyleVar()
+		imgui.PopFont()
+		if colors then imgui.PopStyleColor(4) end
+		return clicked and kind ~= "busy"
+	end
+
+	function UI.section(label, flags)
+		imgui.PushFont(UI.sectionFont)
+		imgui.PushStyleVarVec2(imgui.StyleVar.FramePadding,imgui.ImVec2(4,4))
+		local open = imgui.CollapsingHeader(u8(label), flags)
+		imgui.PopStyleVar()
+		imgui.PopFont()
+		return open
+	end
+
+	function UI.tab(label)
+		if not imgui.BeginTabItem(u8(label)) then return false end
+		local a, b = imgui.GetItemRectMin(), imgui.GetItemRectMax()
+		imgui.GetWindowDrawList():AddRectFilled(imgui.ImVec2(a.x,b.y-2), b, UI.packedAccent)
+		return true
+	end
+
+	function UI.window(id, open, width, title, accent, subtitle)
+		local sw, sh = getScreenResolution()
+		local v = imgui.ImVec2
+		width = math.min(width,sw-32)
+		-- При смене вкладки или раскрытии секции окно может вырасти до высоты экрана.
+		if UI.reposition and UI.reposition.id == id then
+			imgui.SetNextWindowPos(UI.reposition.pos)
+			UI.reposition = nil
+		else
+			imgui.SetNextWindowPos(v(sw/2,sh/2), imgui.Cond.FirstUseEver, v(0.5,0.5))
+		end
+		imgui.SetNextWindowSizeConstraints(v(width,0),v(width,sh-32))
+		local flags = imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoCollapse
+		if not imgui.Begin(id,open,flags) then return false end
+		local pos, size = imgui.GetWindowPos(), imgui.GetWindowSize()
+		local x = math.max(16,math.min(pos.x,sw-size.x-16))
+		local y = math.max(16,math.min(pos.y,sh-size.y-16))
+		if x ~= pos.x or y ~= pos.y then UI.reposition = {id=id,pos=v(x,y)} end
+		imgui.BeginGroup()
+		imgui.PushStyleVarVec2(imgui.StyleVar.ItemSpacing,v(4,4))
+		imgui.PushFont(menuFont)
+		imgui.TextUnformatted(title)
+		imgui.SameLine(0,0)
+		imgui.TextColored(UI.colors.accent,"%s",accent)
+		imgui.PopFont()
+		imgui.TextDisabled("%s",subtitle)
+		imgui.PopStyleVar()
+		imgui.EndGroup()
+		imgui.SameLine(imgui.GetWindowContentRegionMax().x-36)
+		if UI.button("##close",nil,36) then open[0] = false end
+		local p, dl = imgui.GetItemRectMin(), imgui.GetWindowDrawList()
+		local ink = imgui.GetColorU32(imgui.IsItemHovered() and imgui.Col.Text or imgui.Col.TextDisabled)
+		dl:AddLine(v(p.x+13,p.y+13),v(p.x+23,p.y+23),ink,2)
+		dl:AddLine(v(p.x+23,p.y+13),v(p.x+13,p.y+23),ink,2)
+		imgui.Separator()
+		return true
+	end
+
+	-- Не передаём подписи из манифеста как формат printf. Длинные строки переносим.
+	function UI.wrap(text, muted)
+		imgui.PushStyleColor(imgui.Col.Text, muted and UI.colors.muted or UI.colors.body)
+		imgui.PushTextWrapPos(0)
+		imgui.TextUnformatted(text)
+		imgui.PopTextWrapPos()
+		imgui.PopStyleColor()
+	end
+
+	function UI.choice(label, active, radio)
+		local c = UI.colors
+		imgui.PushStyleVarFloat(imgui.StyleVar.FrameBorderSize,0)
+		imgui.PushStyleVarVec2(imgui.StyleVar.FramePadding,imgui.ImVec2(4,(18-imgui.GetFontSize())/2))
+		imgui.PushStyleVarFloat(imgui.StyleVar.FrameRounding,4)
+		imgui.PushStyleColor(imgui.Col.FrameBg,active and c.accent or c.strong)
+		imgui.PushStyleColor(imgui.Col.FrameBgHovered,active and c.hover or c.off)
+		imgui.PushStyleColor(imgui.Col.FrameBgActive,active and c.press or c.faint)
+		imgui.PushStyleColor(imgui.Col.CheckMark,active and c.bg or c.accent)
+		boolBuf[0] = active
+		local changed
+		if radio then
+			changed = imgui.RadioButtonBool(label,active)
+		else
+			changed = imgui.Checkbox(label,boolBuf)
+		end
+		imgui.PopStyleColor(4)
+		imgui.PopStyleVar(3)
+		return changed, boolBuf[0]
+	end
 
 	-- "(?)" справа от последнего элемента, текст - при наведении
 	local function hint(text)
@@ -3744,9 +4195,7 @@ do
 
 	-- Возвращает: нажали ли, новое значение
 	local function checkbox(label, value)
-		boolBuf[0] = value
-		local changed = imgui.Checkbox(u8(label), boolBuf)
-		return changed, boolBuf[0]
+		return UI.choice(u8(label),value)
 	end
 
 	local function configCheckbox(label, key)
@@ -3757,23 +4206,34 @@ do
 		return changed, on
 	end
 
-	-- Подпись сверху, ползунок во всю ширину окна
-	local function configSlider(label, key, format)
-		local c = CONFIG[key]
-		imgui.Text(u8(label))
-		imgui.PushItemWidth(-1)
-		if c[4] then
-			floatBuf[0] = cfg[key]
-			if imgui.SliderFloat("##" .. key, floatBuf, c[2], c[3], u8(format)) then
-				setConfig(key, floatBuf[0])
-			end
+	-- Значение рядом с ползунком, чтобы оранжевый бегунок не закрывал цифры.
+	local function configSlider(label, key, format, max)
+		local spec = CONFIG[key]
+		local buf = spec[4] and floatBuf or intBuf
+		local slider = spec[4] and imgui.SliderFloat or imgui.SliderInt
+		buf[0] = cfg[key]
+		imgui.PushStyleVarVec2(imgui.StyleVar.FramePadding,imgui.ImVec2(12,4))
+		local caption = u8(label)
+		if imgui.CalcTextSize(caption).x <= 152 then
+			imgui.AlignTextToFramePadding()
+			imgui.TextUnformatted(caption)
+			imgui.SameLine(180)
 		else
-			intBuf[0] = cfg[key]
-			if imgui.SliderInt("##" .. key, intBuf, c[2], c[3], u8(format)) then
-				setConfig(key, intBuf[0])
-			end
+			UI.wrap(caption)
 		end
-		imgui.PopItemWidth()
+		-- Сохраняем точность ползунка и ввод по Ctrl+клику.
+		local editing = UI.activeSlider == key and imgui.GetIO().WantTextInput
+		if not editing then imgui.PushStyleColor(imgui.Col.Text,UI.colors.clear) end
+		imgui.SetNextItemWidth(-64)
+		if slider("##" .. key,buf,spec[2],max or spec[3],spec[4] and "%.1f" or "%d") then
+			setConfig(key,buf[0])
+		end
+		if imgui.IsItemActive() then UI.activeSlider = key end
+		if not editing then imgui.PopStyleColor() end
+		local value = u8(string.format(format or "%d",cfg[key]))
+		imgui.SameLine(imgui.GetWindowContentRegionMax().x-imgui.CalcTextSize(value).x)
+		imgui.TextColored(UI.colors.soft,"%s",value)
+		imgui.PopStyleVar()
 	end
 
 	local function configColor(label, key)
@@ -3781,12 +4241,15 @@ do
 		colorBuf[0] = math.floor(c / 0x10000) / 255
 		colorBuf[1] = math.floor(c / 0x100) % 0x100 / 255
 		colorBuf[2] = c % 0x100 / 255
+		imgui.PushStyleVarVec2(imgui.StyleVar.FramePadding,imgui.ImVec2(12,4))
+		imgui.SetNextItemWidth(imgui.GetFrameHeight())
 		if imgui.ColorEdit3(u8(label), colorBuf, imgui.ColorEditFlags.NoInputs) then
 			local function byte(f)
 				return math.floor(math.min(math.max(f, 0), 1) * 255 + 0.5)
 			end
 			setConfig(key, byte(colorBuf[0]) * 0x10000 + byte(colorBuf[1]) * 0x100 + byte(colorBuf[2]))
 		end
+		imgui.PopStyleVar()
 	end
 
 	-- Drag from the initial rectangle so clamping at an edge never shifts the opposite corner.
@@ -3833,130 +4296,119 @@ do
 	function SS.overlay()
 		local sw, sh = getScreenResolution()
 		local v, dl = imgui.ImVec2, imgui.GetBackgroundDrawList()
+		local ink = SS.paint
 		local function drawNotice()
 			if not SS.notice or SS.pending then return end
 			local label = u8(SS.notice)
-			local px, py = math.max(0, sw-imgui.CalcTextSize(label).x-36), math.floor(sh*0.45)
-			dl:AddRectFilled(v(px,py),v(sw-8,py+36),0xe6222222)
-			dl:AddRectFilled(v(px,py),v(px+4,py+36),0xff3838b0)
-			dl:AddText(v(px+12,py+10),0xffffffff,label)
+			local px, py = sw-imgui.CalcTextSize(label).x-48, sh-56
+			dl:AddRectFilled(v(px,py),v(sw-16,py+40),ink.panel,9)
+			dl:AddRectFilled(v(px+8,py),v(sw-24,py+2),SS.success and ink.success or ink.failure)
+			dl:AddText(v(px+16,py+11),ink.text,label)
 		end
 		if not SS.frame and not SS.pending then return drawNotice() end
 		if SS.edit then SS.dragFrame(sw,sh) end
 		local fx,fy,w,h = SS.bounds(sw,sh)
 		local x = math.max(0, math.min(w-80, cfg.ss_left+cfg.ss_x))
-		local y = math.max(0, math.min(h-cfg.ss_font-1, cfg.ss_top+cfg.ss_y))
-		local rows = math.min(cfg.ss_lines, math.floor((h-y)/(cfg.ss_font+1)))
-		local messages = {}
-		local asi, oldest = SS.asiHistory()
+		local asi, oldest, base = SS.asiHistory()
+		local font = base and SS.asiFont(base)
+		if not font then
+			local style = SS.nativeStyle(sw)
+			if not style.texture then SS.native = SS.makeFont(style,imgui) end
+			font = SS.native
+			if not font or not font.texture then
+				SS.reset()
+				SS.notify("FastSS Не удалось загрузить шрифт чата.")
+				return
+			end
+		end
+		local scale = cfg.ss_custom_font == 1 and cfg.ss_font/font.size or 1
+		local step = font.step*scale
+		SS.lineHeight = math.ceil(step)
+		local y = math.max(0, math.min(h-SS.lineHeight, cfg.ss_top+cfg.ss_y))
+		local rows = math.min(cfg.ss_lines, math.floor((h-y+0.0001)/step))
+		local lines = {}
 		local history = asi or sampGetChatString
 		local adLabel, adTag = "Объявление", "[Реклама]"
 		if asi then adLabel, adTag = u8(adLabel), u8(adTag) end
 		for i = 99-SS.scroll, oldest or 0, -1 do
 			local text, prefix, color, nick = history(i)
-			if text and text ~= "" and not text:find("[SFRP]{EBEBEB} FastSS ",1,true) then
+			-- Не включаем уведомления самого FastSS, в том числе из истории до обновления.
+			if text and text ~= "" and not text:find("[SFRP]{EBEBEB} FastSS ",1,true)
+				and not (SS.messagePrefix and text:find(SS.messagePrefix,1,true)) then
 				local player = prefix and prefix ~= ""
 				local ooc = text:find("((",1,true) or text:find("[OOC]",1,true)
 				local ad = text:find(adLabel,1,true) or text:find(adTag,1,true)
 				if (player and cfg.ss_players == 1 or not player and cfg.ss_server == 1)
 					and (not ooc or cfg.ss_ooc == 1) and (not ad or cfg.ss_ads == 1) then
-					messages[#messages+1] = {text, player and prefix .. " " or "", color, nick}
-					if #messages >= rows then break end
+					local wrapped = SS.wrap(font, asi and 65001 or 1251, (w-x-3)/scale, text,
+						player and prefix .. " " or "", color, nick)
+					for j = #wrapped, 1, -1 do
+						lines[#lines+1] = wrapped[j]
+						if #lines >= rows then break end
+					end
+					if #lines >= rows then break end
 				end
 			end
 		end
 		dl:PushClipRect(v(fx,fy), v(fx+w,fy+h))
-		imgui.PushFont(menuFont)
-		local scale = cfg.ss_font/18
-		for _,m in ipairs(messages) do
-			if not asi then m[1], m[2] = u8(m[1]), u8(m[2]) end
-			local plain = (m[2] .. m[1]):gsub("{%x%x%x%x%x%x}", "")
-			scale = math.min(scale, (w-x-3)/math.max(1, imgui.CalcTextSize(plain).x))
-		end
-		y = fy+y
-		for i = #messages, 1, -1 do
-			local m = messages[i]
-			local prefix, text = m[2], m[1]
-			local pos = fx+x
-			local function part(str, rgb)
-				rgb = rgb or 0xffffff
-				for chunk, hex in (str .. "{000000}"):gmatch("(.-){(%x%x%x%x%x%x)}") do
-					if chunk ~= "" then
-						local col = 0xff000000 + rgb%256*65536 + bit.band(rgb,0xff00) + bit.band(bit.rshift(rgb,16),255)
-						dl:AddTextFontPtr(menuFont, 18*scale, v(pos+1,y+1), 0xff000000, chunk)
-						dl:AddTextFontPtr(menuFont, 18*scale, v(pos,y), col, chunk)
-						pos = pos + imgui.CalcTextSize(chunk).x * scale
-					end
-					rgb = tonumber(hex,16)
-				end
-			end
-			part(prefix, m[4])
-			part(text, m[3])
-			y = y+cfg.ss_font+1
-		end
-		imgui.PopFont()
+		SS.drawChat(dl,v,font,lines,fx+x,fy+y,scale)
 		dl:PopClipRect()
 		if SS.pending then SS.ready = true; return end
 
 		local right, bottom = fx+w, fy+h
-		dl:AddRectFilled(v(0,0),v(sw,fy),0x90000000)
-		dl:AddRectFilled(v(0,bottom),v(sw,sh),0x90000000)
-		dl:AddRectFilled(v(0,fy),v(fx,bottom),0x90000000)
-		dl:AddRectFilled(v(right,fy),v(sw,bottom),0x90000000)
-		dl:AddRect(v(fx,fy),v(right-1,bottom-1),0xffffffff)
+		dl:AddRectFilled(v(0,0),v(sw,fy),ink.shade)
+		dl:AddRectFilled(v(0,bottom),v(sw,sh),ink.shade)
+		dl:AddRectFilled(v(0,fy),v(fx,bottom),ink.shade)
+		dl:AddRectFilled(v(right,fy),v(sw,bottom),ink.shade)
+		dl:AddRect(v(fx,fy),v(right-1,bottom-1),ink.accent)
 		if cfg.ss_grid == 1 then
 			for i = 1, 2 do
-				dl:AddLine(v(fx+i*w/3,fy),v(fx+i*w/3,bottom),0x70ffffff)
-				dl:AddLine(v(fx,fy+i*h/3),v(right,fy+i*h/3),0x70ffffff)
+				dl:AddLine(v(fx+i*w/3,fy),v(fx+i*w/3,bottom),ink.grid)
+				dl:AddLine(v(fx,fy+i*h/3),v(right,fy+i*h/3),ink.grid)
 			end
 		end
 		if SS.edit then
 			for _,cx in ipairs({fx,right}) do
 				for _,cy in ipairs({fy,bottom}) do
-					dl:AddRectFilled(v(cx-9,cy-9),v(cx+9,cy+9),0xff4444cc)
+					dl:AddRectFilled(v(cx-9,cy-9),v(cx+9,cy+9),ink.accent,4)
 				end
 			end
 		end
-		local hintY = bottom+24 <= sh and bottom+2 or math.max(0,fy-23)
-		local hint = u8(string.format("%dx%d %s | Alt + ЛКМ - сдвиг, углы - размер | F11 Сохранить | F2 Меню | F9 Выход",
-			w,h,cfg.ss_png == 1 and "PNG" or "JPEG"))
-		local hx = math.max(0,math.min(fx,sw-imgui.CalcTextSize(hint).x-14))
-		dl:AddRectFilled(v(hx,hintY), v(hx+imgui.CalcTextSize(hint).x+14,hintY+21), 0xd0222222)
-		dl:AddText(v(hx+6,hintY+3),0xffffffff,hint)
+		local size = string.format("%dx%d %s",w,h,cfg.ss_png == 1 and "PNG" or "JPEG")
+		local hint = u8("Alt + ЛКМ — сдвиг и размер    F11 Сохранить    F2 Меню    F9 Выход")
+		local offset = imgui.CalcTextSize(size).x+16
+		local width = offset+imgui.CalcTextSize(hint).x+32
+		local hx = math.max(8,math.min(fx,sw-width-8))
+		local hy = bottom+48 <= sh and bottom+8 or fy >= 48 and fy-44 or sh-44
+		if SS.notice and hy+36 > sh-64 and hx+width > sw-imgui.CalcTextSize(u8(SS.notice)).x-56 then hy = sh-100 end
+		dl:AddRectFilled(v(hx,hy),v(hx+width,hy+36),ink.panel,9)
+		dl:AddText(v(hx+16,hy+9),ink.accent,size)
+		dl:AddText(v(hx+16+offset,hy+9),ink.text,hint)
 		drawNotice()
 	end
 
 	function SS.settings()
 		local sw, sh = getScreenResolution()
-		local width = math.min(570,sw)
-		imgui.SetNextWindowPos(imgui.ImVec2(sw/2,sh/2), imgui.Cond.FirstUseEver, imgui.ImVec2(0.5,0.5))
-		imgui.SetNextWindowSizeConstraints(imgui.ImVec2(width,0),imgui.ImVec2(width,sh))
-		if imgui.Begin("##FastSS", SS.open, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoCollapse) then
-			imgui.PushFont(menuFont)
-			imgui.Text("FastSS")
-			imgui.PopFont()
-			imgui.SameLine(width-30)
-			if imgui.Button("X",imgui.ImVec2(20,20)) then SS.open[0] = false end
-			local x,y,w,h = SS.bounds(sw,sh)
-			imgui.TextDisabled(string.format("%dx%d   X %d   Y %d   |   %s   |   screenshots",w,h,x,y,cfg.ss_png == 1 and "PNG" or "JPEG"))
-			imgui.Separator()
-			if imgui.Button(u8(SS.frame and "К рамке" or "Открыть рамку (F9)")) then
+		local x,y,w,h = SS.bounds(sw,sh)
+		if UI.window("##FastSS", SS.open, 600, "Fast", "SS",
+			string.format("%dx%d   X %d   Y %d   |   %s   |   screenshots",w,h,x,y,cfg.ss_png == 1 and "PNG" or "JPEG")) then
+			local column = math.floor((imgui.GetContentRegionAvail().x-16)/3)
+			if UI.button(SS.frame and "К рамке" or "Открыть рамку (F9)", "accent", column) then
 				if not SS.frame then SS.toggleFrame() end
 				SS.open[0] = false
 			end
 			imgui.SameLine()
-			if imgui.Button(u8("Сохранить (F11)")) then SS.shoot() end
+			if UI.button("Сохранить (F11)", "primary", column) then SS.shoot() end
 			imgui.SameLine()
-			if imgui.Button(u8(SS.cam and "Выключить CamHunt" or "CamHunt (F3)")) then SS.camera(not SS.cam) end
-			imgui.TextDisabled(u8("Зажмите Alt и тяните рамку левой кнопкой мыши. За углы меняйте размер."))
+			if UI.button(SS.cam and "Выключить CamHunt" or "CamHunt (F3)", nil, -1) then SS.camera(not SS.cam) end
+			UI.wrap(u8("Alt + ЛКМ — переместить рамку. Потяните за угол, чтобы изменить размер."), true)
 			imgui.Separator()
 			local function slider(label, key, max)
-				local spec = CONFIG[key]
-				intBuf[0] = cfg[key]
-				if imgui.SliderInt(u8(label), intBuf, spec[2], max or spec[3]) then setConfig(key, intBuf[0]) end
+				configSlider(label,key,nil,max)
 			end
+			local presetWidth = math.floor((imgui.GetContentRegionAvail().x-24)/4)
 			local function size(w,h,label)
-				if imgui.Button(label or (w .. "x" .. h)) then
+				if UI.button(label or (w .. "x" .. h), nil, label and -1 or presetWidth) then
 					setConfig("ss_width",math.min(w,sw))
 					setConfig("ss_height",math.min(h,sh))
 					setConfig("ss_frame_x",0)
@@ -3964,9 +4416,9 @@ do
 				end
 			end
 			if imgui.BeginTabBar("##ss") then
-				if imgui.BeginTabItem(u8("Кадр")) then
+				if UI.tab("Кадр") then
 					size(800,700); imgui.SameLine(); size(1000,700); imgui.SameLine(); size(1280,720)
-					imgui.SameLine(); size(sw,sh,u8("Весь экран"))
+					imgui.SameLine(); size(sw,sh,"Весь экран")
 					slider("Ширина", "ss_width", sw)
 					slider("Высота", "ss_height", sh)
 					x,y,w,h = SS.bounds(sw,sh)
@@ -3974,7 +4426,7 @@ do
 					if y ~= cfg.ss_frame_y then setConfig("ss_frame_y",y) end
 					if sw > w then slider("Рамка X", "ss_frame_x", sw-w) end
 					if sh > h then slider("Рамка Y", "ss_frame_y", sh-h) end
-					if imgui.Button(u8("По центру")) then
+					if UI.button("По центру") then
 						setConfig("ss_frame_x",(sw-w)/2)
 						setConfig("ss_frame_y",(sh-h)/2)
 					end
@@ -3983,44 +4435,48 @@ do
 					configCheckbox("Сетка третей", "ss_grid")
 					imgui.EndTabItem()
 				end
-				if imgui.BeginTabItem(u8("Пресеты")) then
+				if UI.tab("Пресеты") then
 					for i = 1, 3 do
 						local id = "ss" .. i .. "_"
-						if imgui.Button(u8("Применить " .. i)) then
+						if UI.button("Применить " .. i, nil, column) then
 							for key in pairs(SS.profile) do setConfig("ss_" .. key, cfg[id .. key]) end
 						end
 						imgui.SameLine()
-						if imgui.Button(u8("Записать " .. i)) then
+						if UI.button("Записать " .. i, nil, column) then
 							for key in pairs(SS.profile) do setConfig(id .. key, cfg["ss_" .. key]) end
 						end
 						imgui.SameLine()
-						imgui.Text(string.format("%dx%d  %s",cfg[id.."width"],cfg[id.."height"],cfg[id.."png"] == 1 and "PNG" or "JPEG"))
+						imgui.AlignTextToFramePadding()
+						local description = string.format("%dx%d  %s",cfg[id.."width"],cfg[id.."height"],cfg[id.."png"] == 1 and "PNG" or "JPEG")
+						imgui.SetCursorPosX(imgui.GetWindowContentRegionMax().x-imgui.CalcTextSize(description).x)
+						imgui.TextDisabled(description)
 					end
 					imgui.Separator()
 					imgui.EndTabItem()
 				end
-				if imgui.BeginTabItem(u8("Чат SA-MP")) then
-					slider("Размер текста", "ss_font")
+				if UI.tab("Чат SA-MP") then
+					configCheckbox("Свой размер текста", "ss_custom_font")
+					if cfg.ss_custom_font == 1 then slider("Размер текста", "ss_font") end
 					slider("Отступ слева", "ss_left")
 					slider("Отступ сверху", "ss_top")
 					slider("Сдвиг X", "ss_x", math.min(sw,cfg.ss_width))
 					slider("Сдвиг Y", "ss_y", math.min(sh,cfg.ss_height))
 					slider("Шаг стрелок", "ss_step")
 					slider("Строк", "ss_lines")
-					if imgui.Button(u8("Сбросить сдвиг (Home)")) then SS.move(0,0) end
-					imgui.TextDisabled(u8("Стрелки двигают чат. PgUp и PgDn листают историю."))
+					if UI.button("Сбросить сдвиг (Home)") then SS.move(0,0) end
+					UI.wrap(u8("Стрелки двигают чат. PgUp и PgDn листают историю."), true)
 					configCheckbox("Игроки", "ss_players")
 					configCheckbox("Сервер и клиент", "ss_server")
 					configCheckbox("Показывать (( ... )) и [OOC]", "ss_ooc")
 					configCheckbox("Показывать объявления и рекламу", "ss_ads")
 					imgui.EndTabItem()
 				end
-				if imgui.BeginTabItem("CamHunt") then
+				if UI.tab("CamHunt") then
 					configCheckbox("Включать с рамкой", "ss_auto")
 					slider("Скорость", "ss_speed")
 					slider("Чувствительность", "ss_sensitivity")
-					imgui.Text(u8("F3 - камера, P - фиксация, мышь - обзор"))
-					imgui.Text(u8("I / K - вперёд и назад, J / L - в стороны, O / U - вверх и вниз"))
+					UI.wrap(u8("F3 — камера, P — фиксация, мышь — обзор"))
+					UI.wrap(u8("I / K — вперёд и назад, J / L — в стороны, O / U — вверх и вниз"))
 					imgui.EndTabItem()
 				end
 				imgui.EndTabBar()
@@ -4031,41 +4487,24 @@ do
 	end
 
 	local function drawMenu()
-		local w, h = getScreenResolution()
-		imgui.SetNextWindowPos(imgui.ImVec2(w / 2, h / 2), imgui.Cond.FirstUseEver, imgui.ImVec2(0.5, 0.5))
-		-- Ширина постоянная: элементы шириной -1 (во всё окно) не раздувают окно с AlwaysAutoResize
-		imgui.SetNextWindowSizeConstraints(imgui.ImVec2(MENU_WIDTH, 0), imgui.ImVec2(MENU_WIDTH, h))
-		imgui.Begin("##sfrp", menuOpen, imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoCollapse)
-
-		imgui.BeginGroup()
-		imgui.PushStyleVarVec2(imgui.StyleVar.ItemSpacing, imgui.ImVec2(0, 2))
-		imgui.PushFont(menuFont)
-		imgui.Text("San Fierro RolePlay")
-		imgui.PopFont()
-		imgui.TextDisabled(u8("Настройки, версия ") .. VERSION)
-		imgui.PopStyleVar(1)
-		imgui.EndGroup()
-
-		imgui.SameLine(MENU_WIDTH - 30)
-		if imgui.Button("X", imgui.ImVec2(20, 20)) then
-			menuOpen[0] = false
+		if not UI.window("##sfrp", menuOpen, 480, "Brentwood ", "Project", u8("Настройки, версия ") .. VERSION) then
+			imgui.End()
+			return
 		end
-
-		imgui.Separator()
 		if updateVersion or updateStarted then
 			local label = updateStarted and "Скачивание..." or "Обновить скрипт до " .. updateVersion
-			if imgui.Button(u8(label), imgui.ImVec2(-1, 0)) and not updateStarted then
+			if UI.button(label, updateStarted and "busy" or "primary", -1) then
 				startUpdate()
 			end
 		end
 
-		if imgui.Button(u8("FastSS Снимки и камера (F2)"), imgui.ImVec2(-1, 0)) then
+		if UI.button("FastSS   Снимки и камера (F2)", (updateVersion or updateStarted) and "accent" or "primary", -1) then
 			menuOpen[0], SS.open[0] = false, true
 		end
 		local open = imgui.TreeNodeFlags.DefaultOpen
-		if imgui.CollapsingHeader(u8("Снег"), open) then
+		if UI.section("Снег", open) then
 			for mode = SNOW_OFF, SNOW_ALWAYS do
-				if imgui.RadioButtonBool(u8(SNOW_MODES[mode]), cfg.mode == mode) and cfg.mode ~= mode then
+				if UI.choice(u8(SNOW_MODES[mode]), cfg.mode == mode, true) and cfg.mode ~= mode then
 					setConfig("mode", mode)
 				end
 			end
@@ -4073,21 +4512,21 @@ do
 			configSlider("Размер снежинок", "snow_size", "%d%%")
 		end
 
-		if imgui.CollapsingHeader(u8("Синхронизация"), open) then
+		if UI.section("Синхронизация", open) then
 			configCheckbox("Показывать, кто печатает", "show_typing")
 			hint("Значок клавиатуры у игроков, которые пишут в чат.")
 			configCheckbox("Сообщать, что я печатаю", "send_typing")
-			hint("Выключено - другие игроки не увидят значок у вас.")
+			hint("Выключено — другие игроки не увидят значок у вас.")
 			configCheckbox("Синхронизировать тонировку", "sync_tint")
-			hint("Тонировка стёкол, которую ставят в СТО.\nВыключено - стёкла всех машин без тонировки.")
+			hint("Тонировка стёкол, которую ставят в СТО.\nВыключено — стёкла всех машин без тонировки.")
 			local changed, on = configCheckbox("Синхронизировать handling", "sync_handling")
 			if changed and not on then
 				detachAll()
 			end
-			hint("Дрифт-тюнинг и клиренс, которые ставят в СТО.\nВыключено - все машины ездят и стоят как стоковые.")
+			hint("Дрифт-тюнинг и клиренс, которые ставят в СТО.\nВыключено — все машины ездят и стоят как стоковые.")
 		end
 
-		if has(F_TRACERS) and imgui.CollapsingHeader(u8("Трассера выстрелов")) then
+		if has(F_TRACERS) and UI.section("Трассера выстрелов") then
 			local changed, on = configCheckbox("Показывать трассера (/tracers)", "tracers")
 			if changed then
 				tracersEnabled = on
@@ -4101,47 +4540,47 @@ do
 			configColor("Попадание в игрока", "tracer_c1")
 			configColor("Попадание в транспорт", "tracer_c2")
 			configColor("Попадание в объект", "tracer_c3")
-			if imgui.Button(u8("Очистить трассера"), imgui.ImVec2(-1, 0)) then
+			if UI.button("Очистить трассера", "remove", -1) then
 				tracers = {}
 			end
 		end
 
-		if has(F_SKINS) and imgui.CollapsingHeader(u8("Скины игроков")) then
-			imgui.TextWrapped(u8("Свои модели, которые игроки загрузили на сайте. Без них вы видите вместо таких скинов обычные скины GTA."))
+		if has(F_SKINS) and UI.section("Скины игроков") then
+			UI.wrap(u8("Свои модели, которые игроки загрузили на сайте. Без них вы видите вместо таких скинов обычные скины GTA."))
 			for _, mode in ipairs({ SKINS_ASK, SKINS_ALL, SKINS_NEEDED, SKINS_OFF }) do
-				if imgui.RadioButtonBool(u8(SKINS_MODES[mode]), cfg.skins_mode == mode) and cfg.skins_mode ~= mode then
+				if UI.choice(u8(SKINS_MODES[mode]), cfg.skins_mode == mode, true) and cfg.skins_mode ~= mode then
 					Skins.setMode(mode)
 				end
 			end
 			if Skins.hasModloader() then
 				imgui.TextDisabled(u8("Папка: modloader\\sfrp-skins"))
 			else
-				imgui.TextWrapped(u8("ModLoader не найден - скины не скачиваются. Установите его в папку игры и перезапустите её."))
+				UI.wrap(u8("ModLoader не найден — скины не скачиваются. Установите его в папку игры и перезапустите её."))
 			end
-			imgui.TextDisabled(u8(string.format("Скачано %d из %d%s", Skins.have, Skins.total,
-				Skins.total > Skins.have and string.format(", осталось %.1f МБ", Skins.missingBytes / 1048576) or "")))
+			UI.wrap(u8(string.format("Скачано %d из %d%s", Skins.have, Skins.total,
+				Skins.total > Skins.have and string.format(", осталось %.1f МБ", Skins.missingBytes / 1048576) or "")), true)
 			if Skins.downloading > 0 then
 				imgui.TextDisabled(u8("Скачивание..."))
-			elseif Skins.total > Skins.have and imgui.Button(u8("Скачать недостающие"), imgui.ImVec2(-1, 0)) then
+			elseif Skins.total > Skins.have and UI.button("Скачать недостающие", nil, -1) then
 				Skins.downloadAll()
 			end
-			if Skins.have > 0 and imgui.Button(u8("Очистить скачанные"), imgui.ImVec2(-1, 0)) then
+			if Skins.have > 0 and UI.button("Очистить скачанные", "remove", -1) then
 				Skins.clearCache()
 			end
 		end
 
-		if has(64) and imgui.CollapsingHeader(u8("Транспорт игроков")) then
+		if has(64) and UI.section("Транспорт игроков") then
 			local v = Skins.vehicles
-			imgui.TextWrapped(u8("Модели с сайта для отдельных машин. Характеристики остаются от GTA. Визуальный тюнинг и покрасочные работы не показываются."))
+			UI.wrap(u8("Модели с сайта для отдельных машин. Характеристики остаются от GTA. Визуальный тюнинг и покрасочные работы не показываются."))
 			for _, mode in ipairs({ SKINS_ASK, SKINS_ALL, SKINS_NEEDED, SKINS_OFF }) do
-				if imgui.RadioButtonBool(u8(SKINS_MODES[mode]) .. "##vehicles", cfg.vehicles_mode == mode) and cfg.vehicles_mode ~= mode then
+				if UI.choice(u8(SKINS_MODES[mode]) .. "##vehicles", cfg.vehicles_mode == mode, true) and cfg.vehicles_mode ~= mode then
 					v.setMode(mode)
 				end
 			end
 			local have, total, missing, active, supported, version = v.stats()
 			imgui.TextDisabled(u8("Папка: moonloader\\resource\\sfrp\\vehicles"))
 			if not supported then
-				imgui.TextWrapped(u8("Замена недоступна в этой сборке игры."))
+				UI.wrap(u8("Замена недоступна в этой сборке игры."))
 			elseif cfg.vehicles_mode == SKINS_OFF then
 				imgui.TextDisabled(u8("Показ и загрузка отключены."))
 			elseif version == 0 then
@@ -4149,24 +4588,25 @@ do
 			elseif not v.listed then
 				imgui.TextDisabled(u8(active and "Загрузка списка..." or "Список недоступен. Повторим автоматически."))
 			end
-			imgui.TextDisabled(u8(string.format("Скачано %d из %d (%.1f из %.1f МБ), осталось %.1f МБ",
-				have, #v.list, (total-missing)/1048576, total/1048576, missing/1048576)))
+			UI.wrap(u8(string.format("Скачано %d из %d (%.1f из %.1f МБ), осталось %.1f МБ",
+				have, #v.list, (total-missing)/1048576, total/1048576, missing/1048576)), true)
 			if active then
 				imgui.TextDisabled(u8("Скачивание..."))
-			elseif missing > 0 and imgui.Button(u8("Скачать недостающие##vehicles"), imgui.ImVec2(-1, 0)) then
+			elseif missing > 0 and UI.button("Скачать недостающие##vehicles", nil, -1) then
 				v.downloadAll()
 			end
-			if total > missing and imgui.Button(u8("Очистить кэш и отключить показ"), imgui.ImVec2(-1, 0)) then v.clearCache() end
+			if total > missing and UI.button("Очистить кэш и отключить показ", "remove", -1) then v.clearCache() end
 			for _, e in ipairs(v.list) do
-				imgui.TextWrapped(e.label .. u8(string.format(" #%u, версия %d, GTA %d, %.2f МБ - %s",
+				imgui.Separator()
+				UI.wrap(e.label .. u8(string.format(" #%u, версия %d, GTA %d, %.2f МБ — %s",
 					e.id, e.rev, e.base, (e.pc.dff.s + e.pc.txd.s)/1048576, v.status(e))))
 			end
 		end
-		if has(Skins.maps.FEATURE) and imgui.CollapsingHeader(u8("Маппинг игроков")) then
+		if has(Skins.maps.FEATURE) and UI.section("Маппинг игроков") then
 			local maps = Skins.maps
-			imgui.TextWrapped(u8("Замена моделей и текстур карты, которую игроки загрузили на сайте."))
+			UI.wrap(u8("Замена моделей и текстур карты, которую игроки загрузили на сайте."))
 			if not Skins.hasModloader() then
-				imgui.TextWrapped(u8("ModLoader не найден - маппинг не скачивается. Установите его в папку игры и перезапустите её."))
+				UI.wrap(u8("ModLoader не найден — маппинг не скачивается. Установите его в папку игры и перезапустите её."))
 			else
 				local changed, on = checkbox("Скачивать и показывать", cfg.maps_mode == maps.ON)
 				if changed then
@@ -4176,34 +4616,41 @@ do
 					imgui.TextDisabled(u8("Паков пока нет."))
 				end
 				for _, e in ipairs(maps.list) do
-					boolBuf[0] = not maps.disabled[e.id]
-					if imgui.Checkbox(e.title .. "##map" .. e.id, boolBuf) then
-						maps.setEnabled(e.id, boolBuf[0])
+					imgui.Separator()
+					local label = e.title .. "##map" .. e.id
+					local long = e.title:find("##",1,true) or imgui.CalcTextSize(e.title).x > imgui.GetContentRegionAvail().x-32
+					if long then label = "##map" .. e.id end
+					local toggled, enabled = UI.choice(label,not maps.disabled[e.id])
+					if long then
+						imgui.SameLine()
+						UI.wrap(e.title)
+						if imgui.IsItemClicked() then toggled, enabled = true, not enabled end
 					end
-					imgui.TextDisabled(u8(string.format("No. %d, ", e.id)) .. e.owner
-						.. u8(string.format(", %.1f МБ, файлов %d из %d", e.bytes / 1048576, e.have, #e.pc)))
+					if toggled then maps.setEnabled(e.id,enabled) end
+					UI.wrap(u8(string.format("№ %d, ", e.id)) .. e.owner
+						.. u8(string.format(", %.1f МБ, файлов %d из %d", e.bytes / 1048576, e.have, #e.pc)), true)
 				end
 				if maps.downloading() then
 					imgui.TextDisabled(u8("Скачивание..."))
 				elseif maps.restart then
 					imgui.TextDisabled(u8("Изменения видны после перезапуска игры."))
 				end
-				if #maps.list > 0 and not maps.downloading() and imgui.Button(u8("Скачать заново"), imgui.ImVec2(-1, 0)) then
+				if #maps.list > 0 and not maps.downloading() and UI.button("Скачать заново", nil, -1) then
 					maps.wipe()
 				end
-				if #maps.list > 0 and imgui.Button(u8("Удалить скачанные и выключить"), imgui.ImVec2(-1, 0)) then
+				if #maps.list > 0 and UI.button("Удалить скачанные и выключить", "remove", -1) then
 					setConfig("maps_mode", maps.OFF)
 					maps.wipe()
 				end
 			end
 		end
 
-		if imgui.CollapsingHeader(u8("Прочее")) then
+		if UI.section("Прочее") then
 			configCheckbox("Сообщение о скрипте после входа", "join_info")
 			configCheckbox("Проверять обновления", "check_updates")
-			hint("Через 30 с после запуска - есть ли новая версия на GitHub.")
+			hint("Через 30 с после запуска — есть ли новая версия на GitHub.")
 			if not updateVersion and not updateStarted then
-				if imgui.Button(u8("Проверить сейчас"), imgui.ImVec2(-1, 0)) then
+				if UI.button("Проверить сейчас", nil, -1) then
 					checkVersion()
 				end
 				if updateChecked then
@@ -4213,51 +4660,6 @@ do
 		end
 
 		imgui.End()
-	end
-
-	-- Стиль окна - из nyt_scoreboard.lua
-	local function applyMenuStyle()
-		local style = imgui.GetStyle()
-		style.WindowBorderSize = 0.0
-		style.WindowRounding = 10.0
-		style.PopupBorderSize = 0.0
-		style.PopupRounding = 10.0
-		style.ChildRounding = 0.0
-		style.WindowTitleAlign = imgui.ImVec2(0.5, 0.5)
-		style.FrameRounding = 5.0
-		style.ItemSpacing = imgui.ImVec2(10.0, 5.0)
-		style.ScrollbarSize = 15.0
-		style.ScrollbarRounding = 0.0
-		style.GrabMinSize = 12.0      -- у scoreboard 50: ползунок перекрывал значение на себе
-		style.GrabRounding = 4.0
-		style.WindowPadding = imgui.ImVec2(10.0, 10.0)
-		style.FramePadding = imgui.ImVec2(5.0, 3.0)  -- текст по центру высоты поля
-		style.ButtonTextAlign = imgui.ImVec2(0.5, 0.5)
-		style.IndentSpacing = 10.0
-
-		local c = style.Colors
-		local v = imgui.ImVec4
-		c[imgui.Col.Text] = v(1.0, 1.0, 1.0, 1.0)
-		c[imgui.Col.TextDisabled] = v(0.7, 0.7, 0.7, 1.0)
-		c[imgui.Col.WindowBg] = v(0.1, 0.1, 0.1, 0.9)
-		c[imgui.Col.ChildBg] = v(0.15, 0.15, 0.15, 0.9)
-		c[imgui.Col.PopupBg] = v(0.1, 0.1, 0.1, 0.9)
-		c[imgui.Col.Border] = v(0.5, 0.5, 0.5, 1.0)
-		c[imgui.Col.FrameBg] = v(0.15, 0.15, 0.15, 0.9)
-		c[imgui.Col.FrameBgHovered] = v(0.15, 0.15, 0.15, 0.9)
-		c[imgui.Col.FrameBgActive] = v(0.15, 0.15, 0.15, 0.9)
-		c[imgui.Col.CheckMark] = v(0.5, 0.0, 0.0, 1.0)
-		c[imgui.Col.SliderGrab] = v(0.5, 0.0, 0.0, 1.0)
-		c[imgui.Col.SliderGrabActive] = v(0.7, 0.2, 0.2, 0.9)
-		c[imgui.Col.Button] = v(0.25, 0.25, 0.25, 1.0)
-		c[imgui.Col.ButtonHovered] = v(0.6, 0.1, 0.1, 0.9)
-		c[imgui.Col.ButtonActive] = v(0.7, 0.2, 0.2, 0.9)
-		c[imgui.Col.Header] = v(0.5, 0.0, 0.0, 1.0)
-		c[imgui.Col.HeaderHovered] = v(0.6, 0.1, 0.1, 0.9)
-		c[imgui.Col.HeaderActive] = v(0.7, 0.2, 0.2, 0.9)
-		c[imgui.Col.Separator] = v(0.5, 0.0, 0.0, 1.0)
-		c[imgui.Col.SeparatorHovered] = v(0.6, 0.1, 0.1, 0.9)
-		c[imgui.Col.SeparatorActive] = v(0.7, 0.2, 0.2, 0.9)
 	end
 
 	function initMenu()
@@ -4273,13 +4675,9 @@ do
 		floatBuf = imgui.new.float(0)
 		colorBuf = imgui.new.float[3]()
 
-		imgui.OnInitialize(function()
-			applyMenuStyle()
-			-- Основной шрифт mimgui уже trebucbd 14 с кириллицей; заголовок - он же, 18
-			local fonts = imgui.GetIO().Fonts
-			menuFont = fonts:AddFontFromFileTTF(getFolderPath(0x14) .. "\\trebucbd.ttf", 18, nil, fonts:GetGlyphRangesCyrillic())
-		end)
+		imgui.OnInitialize(applyMenuStyle)
 		SS.open = imgui.new.bool(false)
+		SS.messagePrefix = UI.prefix .. "FastSS "
 		local overlay
 		overlay = imgui.OnFrame(function()
 			if SS.notice and localClock() >= SS.untilTime then SS.notice = nil end
