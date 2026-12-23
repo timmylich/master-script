@@ -1312,7 +1312,7 @@ local UPDATE_TIMEOUT = 30.0     -- с: скачивание не закончилось - можно нажать е
 local updateVersion             -- новая версия на GitHub; nil - нет или не проверяли
 local updateChecked = false     -- проверили, новее нет
 local updateStarted             -- localClock() начала скачивания; nil - не качаем
-local reloadPending = false     -- файл заменён: перезапуск из main (не из колбэка скачивания)
+local updateReady               -- скачанный файл: ставим и перезапускаемся из main, когда нет загрузок
 
 local function readFile(path)
 	local f = io.open(path, "rb")
@@ -1347,6 +1347,37 @@ function UI.verified(path, name)
 	return hex == UI.files[name]
 end
 
+-- Колбэк загрузки, пришедший в уже выгруженный скрипт, роняет MoonLoader. Поэтому:
+-- первые секунды ничего не качаем (AutoReboot и подобные перезапускают скрипт второй раз
+-- сразу после замены файла), а перед своим перезапуском прерываем загрузки и ждём их конца.
+UI.queue, UI.active, UI.startedAt, UI.endedAt = {}, {}, localClock(), 0
+
+function UI.download(url, path, callback)
+	UI.queue[#UI.queue + 1] = { url = url, path = path, callback = callback }
+end
+
+function UI.pumpDownloads(now)
+	if updateReady or #UI.queue == 0 or now - UI.startedAt < 5 then
+		return
+	end
+	local jobs = UI.queue
+	UI.queue = {}
+	for _, job in ipairs(jobs) do
+		UI.active[job] = true
+		downloadUrlToFile(job.url, job.path, function(id, status)
+			local stop = updateReady and updateReady.path ~= job.path
+			if stop or status == dlstatus.STATUSEX_ENDDOWNLOAD then
+				UI.active[job] = nil
+				UI.endedAt = localClock()
+			end
+			if stop then
+				return false        -- прервать загрузку
+			end
+			return job.callback(id, status)
+		end)
+	end
+end
+
 function UI.updateFonts()
 	if UI.checkedFonts then return end
 	UI.checkedFonts = true
@@ -1363,7 +1394,7 @@ function UI.updateFonts()
 			end
 			local tmp = path .. ".part"
 			os.remove(tmp)
-			downloadUrlToFile(url .. name, tmp, function(_, status)
+			UI.download(url .. name, tmp, function(_, status)
 				if status == dlstatus.STATUS_ENDDOWNLOADDATA then
 					if UI.verified(tmp, name) then os.rename(tmp, path) else os.remove(tmp) end
 				end
@@ -1376,7 +1407,7 @@ local function checkVersion()
 	local path = os.getenv("TEMP") .. "\\sfrp-version.txt"
 	os.remove(path)
 	-- ?t= - мимо кэша WinINet
-	downloadUrlToFile(VERSION_URL .. "?t=" .. os.time(), path, function(_, status)
+	UI.download(VERSION_URL .. "?t=" .. os.time(), path, function(_, status)
 		if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then
 			return
 		end
@@ -1428,7 +1459,7 @@ local function installUpdate(path, expected)
 end
 
 local function startUpdate()
-	if not updateVersion or (updateStarted and localClock() - updateStarted < UPDATE_TIMEOUT) then
+	if updateReady or not updateVersion or (updateStarted and localClock() - updateStarted < UPDATE_TIMEOUT) then
 		return
 	end
 	local expected = updateVersion
@@ -1436,21 +1467,34 @@ local function startUpdate()
 	os.remove(path)
 	updateStarted = localClock()
 	chat("Скачиваю версию " .. hl(expected) .. "...")
-	downloadUrlToFile(SCRIPT_URL .. "?t=" .. os.time(), path, function(_, status)
+	UI.download(SCRIPT_URL .. "?t=" .. os.time(), path, function(_, status)
 		if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then
 			return
 		end
-		local err = installUpdate(path, expected)
-		os.remove(path)
-		updateStarted = nil
-		if err then
-			chat("Обновить не удалось: " .. err .. ". Скачать вручную: " .. hl(DOWNLOAD_SITE))
-		else
-			updateVersion = nil
-			chat("Скрипт обновлён до версии " .. hl(expected) .. ", перезапускаю.")
-			reloadPending = true
+		if not updateReady then
+			updateReady = { path = path, expected = expected, at = localClock() }
 		end
 	end)
+end
+
+-- Из main: поток загрузки к этому моменту уже закончил работу
+function UI.finishUpdate(now)
+	local update = updateReady
+	local busy = next(UI.active) ~= nil
+	if busy and now - update.at < 60 or not busy and now - UI.endedAt < 1 then
+		return
+	end
+	local err = busy and "не закончились другие загрузки" or installUpdate(update.path, update.expected)
+	os.remove(update.path)
+	updateReady, updateStarted = nil, nil
+	if err then
+		chat("Обновить не удалось: " .. err .. ". Скачать вручную: " .. hl(DOWNLOAD_SITE))
+		return
+	end
+	updateVersion = nil
+	chat("Скрипт обновлён до версии " .. hl(update.expected) .. ", перезапускаю.")
+	thisScript():reload()
+	return true
 end
 
 ------------------------------------------------------------------------------------------
@@ -1614,7 +1658,7 @@ do
 	local function download(file, size, done)
 		local tmp = CACHE .. file .. ".part"
 		os.remove(tmp)
-		downloadUrlToFile("https://" .. DOWNLOAD_SITE .. "/skins/" .. file, tmp, function(_, status)
+		UI.download("https://" .. DOWNLOAD_SITE .. "/skins/" .. file, tmp, function(_, status)
 			if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then
 				return
 			end
@@ -1690,7 +1734,7 @@ do
 	function Skins.fetchManifest()
 		local path = os.getenv("TEMP") .. "\\sfrp-skins.json"
 		os.remove(path)
-		downloadUrlToFile(MANIFEST_URL .. "?v=" .. Skins.manifestVersion .. "&t=" .. os.time(), path, function(_, status)
+		UI.download(MANIFEST_URL .. "?v=" .. Skins.manifestVersion .. "&t=" .. os.time(), path, function(_, status)
 			if status == dlstatus.STATUS_ENDDOWNLOADDATA then
 				Skins.pendingManifest = path
 			end
@@ -2890,7 +2934,7 @@ do
 			createDirectory(dir)
 			local tmp = dir .. file .. "." .. now .. "." .. serial .. ".part"
 			request.tmp = tmp
-			downloadUrlToFile(url .. file .. "?v=" .. version .. "&t=" .. now, tmp, function(_, status)
+			UI.download(url .. file .. "?v=" .. version .. "&t=" .. now, tmp, function(_, status)
 				if status ~= dlstatus.STATUS_ENDDOWNLOADDATA then return end
 				if pending[file] ~= request or version ~= request.version then os.remove(tmp); return end
 				pending[file] = nil
@@ -3337,7 +3381,7 @@ do
 		end
 		local path = os.getenv("TEMP") .. "\\sfrp-maps.json"
 		os.remove(path)
-		downloadUrlToFile(URL .. "manifest.json?v=" .. maps.version .. "&t=" .. os.time(), path, function(_, status)
+		UI.download(URL .. "manifest.json?v=" .. maps.version .. "&t=" .. os.time(), path, function(_, status)
 			if status == dlstatus.STATUS_ENDDOWNLOADDATA then
 				pending = path
 			end
@@ -3350,7 +3394,7 @@ do
 		active = mine
 		makeDirs(job.tmp)
 		os.remove(job.tmp)
-		downloadUrlToFile(job.url, job.tmp, function(_, status)
+		UI.download(job.url, job.tmp, function(_, status)
 			-- ENDDOWNLOADDATA бывает раньше, чем файл дописан: окончательно - только на STATUSEX_ENDDOWNLOAD
 			local final = status == dlstatus.STATUSEX_ENDDOWNLOAD
 			if not final and (status ~= dlstatus.STATUS_ENDDOWNLOADDATA or fileSize(job.tmp) ~= job.size) then
@@ -4950,11 +4994,10 @@ function main()
 			local now = localClock()
 
 			-- Свёрнуто / пауза / большой разрыв кадров (ALT+TAB) - ждём и не трогаем память
-			if reloadPending then
-				reloadPending = false
-				thisScript():reload()
+			if updateReady and UI.finishUpdate(now) then
 				return
 			end
+			UI.pumpDownloads(now)
 			if cfgDirtyAt and now - cfgDirtyAt > CONFIG_SAVE_DELAY then
 				saveConfig()
 			end
