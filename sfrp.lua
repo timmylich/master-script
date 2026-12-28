@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.5.0"
+local VERSION = "1.6.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -3157,10 +3157,10 @@ do
 end
 
 ------------------------------------------------------------------------------------------
--- Загружаемый маппинг (php-api docs/guides/mappings.md): паки DFF/TXD с dl.sf-rp.com/mappings
+-- Загружаемый маппинг (php-api docs/guides/mappings.md): паки DFF/TXD/COL с dl.sf-rp.com/mappings
 -- заменяют стандартные модели. Загружает их ModLoader: включённый пак лежит в
 -- modloader\sfrp-maps\{пак}_{версия}, выключенный - в moonloader\resource\sfrp\maps (туда же
--- качаются недокачанные файлы, чтобы ModLoader их не увидел).
+-- качаются недокачанные файлы, чтобы ModLoader их не увидел). Коллизия - см. maps.installCollision.
 -- Поля Skins.maps, а не локальные: у главной функции файла не больше 200 локальных (LuaJIT)
 ------------------------------------------------------------------------------------------
 
@@ -3181,6 +3181,7 @@ do
 	local ON_DIR = Skins.MODLOADER .. "sfrp-maps\\"
 	local OFF_DIR = getWorkingDirectory() .. "\\resource\\sfrp\\maps\\"
 	local DISABLED_PATH = getWorkingDirectory() .. "\\config\\sfrp-maps.txt"
+	local COL_LIST = OFF_DIR .. "collision.txt"     -- что собрано в ON_DIR\collision
 	local DIALOG_ID = 32543
 	local DOWNLOAD_TIMEOUT = 120.0
 	local active                -- { started } - качается файл
@@ -3253,6 +3254,131 @@ do
 		end
 	end
 
+	local function colPath(e, f)
+		return OFF_DIR .. key(e) .. "\\" .. f.f:match("/(.+)$"):lower()
+	end
+
+	-- Скачанная коллизия включённых паков: архив района -> модель -> файл (модель в нескольких паках - из
+	-- последнего) и то же строкой: "{архив} {пак}_{версия}\{модель}.col"
+	local function wantedCollision()
+		local archives, lines = {}, {}
+		for _, e in ipairs(cfg.maps_mode == maps.ON and maps.list or {}) do
+			for _, f in ipairs(maps.disabled[e.id] and {} or e.col) do
+				if fileSize(colPath(e, f)) == f.s then
+					local archive = f.a:lower()
+					archives[archive] = archives[archive] or {}
+					archives[archive][f.f:match("/(.+)%.col$"):lower()] = colPath(e, f)
+				end
+			end
+		end
+		for archive, models in pairs(archives) do
+			for _, path in pairs(models) do
+				lines[#lines + 1] = archive .. " " .. path:sub(#OFF_DIR + 1) .. "\n"
+			end
+		end
+		table.sort(lines)
+		return archives, table.concat(lines)
+	end
+
+	local function readAll(path)
+		local f = io.open(path, "rb")
+		local data = f and f:read("*a")
+		if f then
+			f:close()
+		end
+		return data or ""
+	end
+
+	local function u32(s, at)
+		local a, b, c, d = s:byte(at, at + 3)
+		return a + b * 256 + c * 65536 + d * 16777216
+	end
+
+	-- Архив района, в котором коллизия моделей из models (имя -> COL) заменена. Второе - сколько заменено
+	local function mergeCollision(archive, models)
+		local out, at, count = {}, 1, 0
+		while #archive - at >= 31 and archive:find("^COL[L234]", at) do
+			local size = u32(archive, at + 4) + 8
+			if size < 32 or at + size - 1 > #archive then
+				break
+			end
+			local new = models[archive:sub(at + 8, at + 29):match("^%Z*"):lower()]
+			count = count + (new and 1 or 0)
+			out[#out + 1] = new or archive:sub(at, at + size - 1)
+			at = at + size
+		end
+		local data = table.concat(out)
+		return data .. ("\0"):rep(-#data % 2048), count
+	end
+	do
+		local function col(name, body)
+			return "COL3" .. string.char(24 + #body, 0, 0, 0) .. name .. ("\0"):rep(24 - #name) .. body
+		end
+		local data, count = mergeCollision(col("Road", "1") .. col("WALL", "22") .. ("\0"):rep(50), { wall = col("wall", "333") })
+		assert(count == 1 and #data == 2048 and data:gsub("%z+$", "") == col("Road", "1") .. col("wall", "333"))
+	end
+
+	-- Файл из models\gta3.img или gta_int.img игрока
+	local function readFromImg(name)
+		for _, img in ipairs({ "gta3.img", "gta_int.img" }) do
+			local f = io.open(Skins.MODLOADER .. "..\\models\\" .. img, "rb")
+			local head = f and f:read(8)
+			local dir = head and #head == 8 and head:sub(1, 4) == "VER2" and f:read(u32(head, 5) * 32) or ""
+			for at = 1, #dir - 31, 32 do
+				if dir:sub(at + 8, at + 31):match("^%Z*"):lower() == name then
+					local size = dir:byte(at + 4) + dir:byte(at + 5) * 256
+					f:seek("set", u32(dir, at) * 2048)
+					local data = f:read(size * 2048)
+					f:close()
+					return data
+				end
+			end
+			if f then
+				f:close()
+			end
+		end
+	end
+
+	-- Коллизия включённых паков - в modloader\sfrp-maps\collision. Отдельный .col на модель не годится: игра
+	-- не смотрит, чья модель в архиве, и родной архив района перезаписал бы её. Поэтому кладём архивы района
+	-- целиком, с заменёнными моделями. Только при выходе из игры: ModLoader обновил бы .col на ходу, а с новыми
+	-- границами игра не находит уже расставленные модели в своих секторах и падает
+	function maps.installCollision()
+		if not maps.known or not Skins.hasModloader() then
+			return
+		end
+		local archives, list = wantedCollision()
+		local old = readAll(COL_LIST)
+		if list == old then
+			return
+		end
+		for archive in old:gmatch("([%w_%-]+%.col) [^\n]+") do
+			os.remove(ON_DIR .. "collision\\" .. archive)
+		end
+		local done = true
+		for archive, models in pairs(archives) do
+			for model, path in pairs(models) do
+				models[model] = readAll(path)
+			end
+			local data, count = mergeCollision(readFromImg(archive) or "", models)
+			if count > 0 then
+				local f = io.open(ON_DIR .. "collision\\" .. archive, "wb")
+				done = f and f:write(data) and done
+				if f then
+					f:close()
+				end
+			else
+				log("maps: no %s in the game archives", archive)
+			end
+		end
+		local f = io.open(COL_LIST, "wb")
+		if f then
+			-- Не записалось - в следующий раз соберём заново (список архивов нужен, чтобы убрать старые)
+			f:write(list, done and "" or "retry\n")
+			f:close()
+		end
+	end
+
 	-- Разложить файлы по папкам: включённые - в modloader, выключенные - из него; чего нет - скачать.
 	-- Можно звать сколько угодно раз: занятый файл переложит следующий вызов
 	local function sync()
@@ -3289,7 +3415,18 @@ do
 					maps.restart = move(onPath, offPath) and true or maps.restart
 				end
 			end
+			for _, f in ipairs(e.col) do
+				local path = colPath(e, f)
+				if fileSize(path) == f.s then
+					e.have = e.have + 1
+				elseif enabled then
+					maps.queue[#maps.queue + 1] = { url = URL .. f.f, tmp = path .. ".part", size = f.s }
+				end
+				makeDirs(ON_DIR .. "collision\\") -- при выходе из игры папку уже не создать
+			end
 		end
+		local _, list = wantedCollision()
+		maps.restart = maps.restart or list ~= readAll(COL_LIST)
 	end
 
 	local function loadDisabled()
@@ -3344,6 +3481,13 @@ do
 	assert(validFile({ f = "12/kb_planter+bush.dff", s = 1 }) and not validFile({ f = "12/../x.dff", s = 1 })
 		and not validFile({ f = "12/x.asi", s = 1 }))
 
+	-- Коллизия: ещё и архив района, в котором она лежит в игре
+	local function validCol(f)
+		return type(f) == "table" and type(f.f) == "string" and type(f.s) == "number" and type(f.a) == "string"
+			and f.f:match("^%d+/[%w_%-%(%)%+]+%.col$") ~= nil and f.a:match("^[%w_%-]+%.col$") ~= nil
+	end
+	assert(validCol({ f = "12/road.col", s = 1, a = "lae2_1.col" }) and not validCol({ f = "12/road.col", s = 1, a = "..\\x.col" }))
+
 	local function readManifest(path)
 		local text = readFile(path)
 		os.remove(path)
@@ -3360,13 +3504,21 @@ do
 				valid = valid and validFile(f)
 				bytes = bytes + (valid and f.s or 0)
 			end
+			local col = {}
+			for _, f in ipairs(valid and type(e.col) == "table" and e.col or {}) do
+				if validCol(f) then
+					col[#col + 1] = f
+					bytes = bytes + f.s
+				end
+			end
 			if valid then
 				-- title и owner - UTF-8, как и ждёт ImGui; чисел с дробной частью в ключах не нужно
 				maps.list[#maps.list + 1] = { id = math.floor(e.id), rev = math.floor(e.rev), title = tostring(e.title or ""),
-					owner = tostring(e.owner or ""), pc = e.pc, bytes = bytes, have = 0 }
+					owner = tostring(e.owner or ""), pc = e.pc, col = col, bytes = bytes, have = 0 }
 			end
 		end
 		maps.version = tonumber(data.v) or maps.version
+		maps.known = true
 		if Skins.hasModloader() then
 			clean(ON_DIR)
 			clean(OFF_DIR)
@@ -3509,6 +3661,16 @@ CONFIG.ss_auto = {0, 0, 1}
 CONFIG.ss_speed = {8, 1, 40}
 CONFIG.ss_sensitivity = {12, 1, 60}
 CONFIG.ss_step = {10, 1, 50}
+-- Клавиши (коды Windows, 0 - не назначена), меняются в FastSS -> "Клавиши"
+CONFIG.key_menu = {0x71, 0, 254}
+CONFIG.key_frame = {0x78, 0, 254}
+CONFIG.key_shot = {0x7A, 0, 254}
+CONFIG.key_cam = {0x72, 0, 254}
+CONFIG.key_lock = {0x50, 0, 254}
+CONFIG.key_format = {0x7B, 0, 254}
+CONFIG.fp_view = {1, 0, 1}              -- вид от первого лица в круге камер GTA (V)
+CONFIG.fp_forward = {10, -20, 50}       -- см от головы
+CONFIG.fp_up = {5, -20, 30}
 
 for key, spec in pairs(CONFIG) do
 	if cfg[key] == nil then cfg[key] = spec[1] end
@@ -3988,49 +4150,510 @@ function SS.move(x, y)
 	saveConfig()
 end
 
+-- Клавиши, которые заняты игрой, SA-MP или самим FastSS: Tab, Enter, Shift/Ctrl/Alt, Esc, пробел,
+-- PgUp/PgDn, Home, стрелки, Win, F6, ~ и буквы управления, чата, камер и сервера (Y, N, H)
+SS.reserved = {}
+for _, key in ipairs({9, 13, 16, 17, 18, 27, 32, 33, 34, 36, 37, 38, 39, 40, 91, 92, 117, 160, 161, 162, 163, 164, 165, 192}) do
+	SS.reserved[key] = true
+end
+for c in ("WASDFTIJKLOUYNHGCQEV"):gmatch(".") do SS.reserved[c:byte()] = true end
+
+function SS.keyName(name)
+	local key = cfg["key_" .. name]
+	if key == 0 then return "не назначена" end
+	local ok, vkeys = pcall(require, "vkeys")
+	return ok and vkeys.id_to_name(key) or "код " .. key
+end
+
+function SS.keyLabel(text, name)
+	return cfg["key_" .. name] == 0 and text or text .. " (" .. SS.keyName(name) .. ")"
+end
+
+-- Клавишу другого действия не дублируем: действия меняются клавишами
+function SS.assign(name, key)
+	if SS.reserved[key] then return false end
+	name = "key_" .. name
+	for other in pairs(CONFIG) do
+		if key ~= 0 and other ~= name and other:find("^key_") and cfg[other] == key then
+			setConfig(other, cfg[name])
+		end
+	end
+	setConfig(name, key)
+	return true
+end
+
+-- Ждём клавишу для SS.bind (кнопка в меню). С 5: левая, правая и средняя кнопки мыши нужны игре
+function SS.waitKey()
+	for key = 5, 254 do
+		if wasKeyPressed(key) then
+			if SS.assign(SS.bind, key == 8 and 0 or key) then
+				SS.bind = nil
+			else
+				SS.notify("Эта клавиша занята игрой. Выберите другую.")
+			end
+			return
+		end
+	end
+end
+
 function SS.tick(now)
-	if not SS.open then return end
 	if SS.pending and now - SS.at > 5 then
 		SS.pending = nil
 		SS.syncChat()
 		SS.notify("Время ожидания снимка истекло.")
 	end
 	local busy = sampIsChatInputActive() or sampIsDialogActive() or sampIsScoreboardOpen() or isSampfuncsConsoleActive()
-	if not busy and not SS.pending and wasKeyPressed(0x71) then
+	local menus = SS.open and (menuOpen[0] or SS.open[0])
+	if not menus then SS.bind, UI.wantText = nil, false end
+	if SS.bind then return SS.waitKey() end
+	-- F1-F24 работают и при курсоре другого скрипта или сервера, буквы - нет: ими могут печатать.
+	-- С Alt не срабатываем: Alt+F9 и подобные - запись NVIDIA/AMD, Alt - правка рамки
+	local free = not sampIsCursorActive()
+	if menus then free = not UI.wantText end
+	local function pressed(name)
+		local key = cfg["key_" .. name]
+		return key ~= 0 and not busy and not SS.pending and not isKeyDown(0x12)
+			and (free or key >= 0x70 and key <= 0x87) and wasKeyPressed(key)
+	end
+	if not SS.open then
+		if pressed("menu") or pressed("frame") then toggleMenu() end -- напишет, что нужен mimgui
+		return
+	end
+	if pressed("menu") then
 		menuOpen[0] = false
 		SS.open[0] = not SS.open[0]
 	end
+	if pressed("frame") then
+		if not (menus and SS.frame) then SS.toggleFrame() end
+		menuOpen[0], SS.open[0] = false, false
+	end
+	if pressed("cam") then SS.camera(not SS.cam) end
+	if pressed("format") then
+		setConfig("ss_png", 1-cfg.ss_png)
+		saveConfig()
+		if not SS.frame then chat(cfg.ss_png == 1 and "FastSS PNG" or "FastSS JPEG") end
+	end
+	if (SS.cam or SS.frame) and pressed("lock") then
+		if not SS.cam then SS.camera(true, true) end
+		SS.cam.lock = not SS.cam.lock
+	end
+	if pressed("shot") then SS.shoot() end
 	SS.edit = SS.frame and not busy and not menuOpen[0] and not SS.open[0] and not SS.pending and isKeyDown(0x12)
 	if not SS.edit and SS.drag then SS.stopDrag() end
 	local blocked = busy or menuOpen[0] or SS.open[0] or SS.pending or SS.edit or sampIsCursorActive()
-	if not blocked then
-		if wasKeyPressed(0x78) then SS.toggleFrame() end
-		if wasKeyPressed(0x72) then SS.camera(not SS.cam) end
-		if wasKeyPressed(0x7B) then
-			setConfig("ss_png", 1-cfg.ss_png)
-			saveConfig()
-			if not SS.frame then chat(cfg.ss_png == 1 and "FastSS PNG" or "FastSS JPEG") end
-		end
-		if wasKeyPressed(0x7A) then SS.shoot() end
-		if (SS.cam or SS.frame) and wasKeyPressed(80) then
-			if not SS.cam then SS.camera(true, true) end
-			SS.cam.lock = not SS.cam.lock
-		end
-		if SS.frame then
-			local step, x, y = cfg.ss_step, cfg.ss_x, cfg.ss_y
-			if wasKeyPressed(37) then SS.move(x-step, y) end
-			if wasKeyPressed(39) then SS.move(x+step, y) end
-			if wasKeyPressed(38) then SS.move(x, y-step) end
-			if wasKeyPressed(40) then SS.move(x, y+step) end
-			if wasKeyPressed(36) then SS.move(0, 0) end
-			if wasKeyPressed(33) then SS.scroll = math.min(99, SS.scroll+cfg.ss_lines) end
-			if wasKeyPressed(34) then SS.scroll = math.max(0, SS.scroll-cfg.ss_lines) end
-		end
+	if not blocked and SS.frame then
+		local step, x, y = cfg.ss_step, cfg.ss_x, cfg.ss_y
+		if wasKeyPressed(37) then SS.move(x-step, y) end
+		if wasKeyPressed(39) then SS.move(x+step, y) end
+		if wasKeyPressed(38) then SS.move(x, y-step) end
+		if wasKeyPressed(40) then SS.move(x, y+step) end
+		if wasKeyPressed(36) then SS.move(0, 0) end
+		if wasKeyPressed(33) then SS.scroll = math.min(99, SS.scroll+cfg.ss_lines) end
+		if wasKeyPressed(34) then SS.scroll = math.max(0, SS.scroll-cfg.ss_lines) end
 	end
 	if SS.cam then SS.fly(blocked, now) end
 end
 
+------------------------------------------------------------------------------------------
+-- Вид от первого лица, как в мобильном клиенте (CFirstPerson.cpp). Камера игры считается как обычно
+-- (прицел, столкновения, управление), после этого точка обзора переносится в голову педа, а перед
+-- следующим расчётом возвращается. Точку и направление пишем и в активную CCam: из них игра считает
+-- выстрел, а SA-MP - синхронизацию прицела, поэтому пуля летит в перекрестье и для сервера тоже.
+-- Адреса и смещения сверены с gta_sa.exe 1.0 US.
+------------------------------------------------------------------------------------------
 
+do
+	local fp = { yaw = 0, pitch = 0, lookAt = 0, hooks = {} }
+	SS.fp = fp
+
+	-- Общая память: сюда пишет tick, отсюда читают перехваты
+	local SHARED = [[typedef struct {
+		uint32_t ped, process, preRender, onProcess, onPreRender, restore;
+		float yaw, pitch, forward, up;
+		char error[256];
+	} SFRPFirstPerson;]]
+	ffi.cdef(SHARED)
+	ffi.cdef[[
+		void* sfrp_newstate(void) __asm__("luaL_newstate");
+		void sfrp_openlibs(void*) __asm__("luaL_openlibs");
+		int sfrp_loadbuffer(void*, const char*, size_t, const char*) __asm__("luaL_loadbuffer");
+		void sfrp_pushnumber(void*, double) __asm__("lua_pushnumber");
+		void sfrp_pushstring(void*, const char*) __asm__("lua_pushstring");
+		int sfrp_pcall(void*, int, int, int) __asm__("lua_pcall");
+		const char* sfrp_tolstring(void*, int, size_t*) __asm__("lua_tolstring");
+		void sfrp_close(void*) __asm__("lua_close");
+	]]
+	local S = ffi.new("SFRPFirstPerson")
+
+	-- Перехваты живут в отдельном состоянии Lua. В своём нельзя: LuaJIT выполнил бы обратный вызов в
+	-- корутине, которая последней обращалась к ffi, - то есть в main() или в потоке mimgui, спящих в wait, и
+	-- они бы уже не проснулись. Функция уходит туда через string.dump: внешние локальные и функции
+	-- MoonLoader ей недоступны
+	local function native(shared, types)
+		local ffi, bit = require("ffi"), require("bit")
+		jit.off()
+		ffi.cdef(types)
+		local S = ffi.cast("SFRPFirstPerson*", shared)
+
+		local CAMERA = 0xB6F028                 -- TheCamera
+		local CAMS, CAM_SIZE = 0x174, 0x238     -- CCam m_aCams[3]
+		local CAM_LOOK = 0x07                   -- u8 x3: смотрим назад, влево, вправо
+		local CAM_MODE = 0x0C
+		local CAM_FRONT = 0x190                 -- Front, за ним Source
+		local CAM_TARGET = 0x21C
+		local CAMERA_RW, CAMERA_MATRIX = 0x954, 0x974
+		local PLACE_MATRIX = 0x14               -- CPlaceable::m_matrix
+		local PED_FLAGS, PED_VEHICLE = 0x46D, 0x58C
+		local RW_NEAR = 0x80
+		local NEAR = 0.1
+		-- Обычные камеры: за педом, прицел, прицел из машины; за машиной. Снайперский прицел, камеру сервера,
+		-- бампер и наблюдение не трогаем
+		local FOOT_MODES = { [4] = true, [53] = true, [55] = true }
+		local CAR_MODES = { [3] = true, [18] = true, [22] = true }
+
+
+		local calcDerived = ffi.cast("void(__thiscall*)(void*, bool, bool)", 0x5150E0)
+		local copyToRw = ffi.cast("void(__thiscall*)(void*, bool)", 0x50AFA0)
+		local setNear = ffi.cast("void*(__cdecl*)(void*, float)", 0x7EE1D0)
+		local getHierarchy = ffi.cast("void*(__cdecl*)(void*)", 0x734A40)
+		local getBoneIndex = ffi.cast("int(__cdecl*)(void*, int)", 0x7C51A0)
+
+		local getBonePosition = ffi.cast("void(__thiscall*)(void*, float*, int, bool)", 0x5E4280)
+
+		local function u8(address) return ffi.cast("uint8_t*", address)[0] end
+		local function u16(address) return ffi.cast("uint16_t*", address)[0] end
+		local function u32(address) return ffi.cast("uint32_t*", address)[0] end
+
+		local function ptr(address)
+			return ffi.cast("void*", address)
+		end
+
+		local function floats(address)
+			return ffi.cast("float*", address)
+		end
+
+		-- Матрица: оси в [0..2], [4..6], [8..10], позиция в [12..14]
+		local function toWorld(m, l)
+			return m[12] + m[0]*l[1] + m[4]*l[2] + m[8]*l[3],
+				m[13] + m[1]*l[1] + m[5]*l[2] + m[9]*l[3],
+				m[14] + m[2]*l[1] + m[6]*l[2] + m[10]*l[3]
+		end
+
+		local function toLocal(m, x, y, z)
+			x, y, z = x - m[12], y - m[13], z - m[14]
+			return { x*m[0] + y*m[1] + z*m[2], x*m[4] + y*m[5] + z*m[6], x*m[8] + y*m[9] + z*m[10] }
+		end
+
+		-- Взгляд из машины: поворот вокруг её "вверх", затем наклон. Возвращает взгляд и верх
+		local function carView(m, yaw, pitch)
+			local cy, sy, cp, sp = math.cos(yaw), math.sin(yaw), math.cos(pitch), math.sin(pitch)
+			local front, up = {}, {}
+			for i = 0, 2 do
+				local flat = m[4+i]*cy - m[i]*sy
+				front[i+1] = flat*cp + m[8+i]*sp
+				up[i+1] = m[8+i]*cp - flat*sp
+			end
+			return front, up
+		end
+		do
+			local m = ffi.new("float[16]", {0,1,0,0, -1,0,0,0, 0,0,1,0, 5,6,7,1}) -- повёрнута на 90 градусов влево
+			local x, y, z = toWorld(m, {1, 2, 3})
+			local l = toLocal(m, x, y, z)
+			assert(x == 3 and y == 7 and z == 10 and l[1] == 1 and l[2] == 2 and l[3] == 3)
+			local f = carView(m, math.pi/2, 0) -- влево от взгляда на -X - это -Y
+			assert(math.abs(f[1]) < 1e-6 and math.abs(f[2] + 1) < 1e-6)
+			local down, up = carView(m, 0, -math.pi/2)
+			assert(math.abs(down[3] + 1) < 1e-6 and math.abs(up[1] + 1) < 1e-6)
+		end
+
+		local fp = {}
+
+		-- Возвращаем игре её камеру: следующий расчёт отталкивается от прежних точки и ближней плоскости
+		local function restore()
+			local s = fp.saved
+			if not s then return end
+			fp.saved = nil
+			local cam = floats(s.cam)
+			local same = true
+			for i = 0, 5 do same = same and cam[i] == s.new[i] end
+			if same then ffi.copy(cam, s.old, 24) end -- иначе камеру уже переставила игра или сервер
+			if s.near and floats(s.rw + RW_NEAR)[0] == s.nearNew then setNear(ptr(s.rw), s.near) end
+		end
+
+		local function apply()
+			local ped, active = S.ped, u8(CAMERA + 0x59)
+			if ped == 0 or active > 2 then fp.base = nil return end
+			local cam = CAMERA + CAMS + active*CAM_SIZE
+			local mode, target, vehicle = u16(cam + CAM_MODE), u32(cam + CAM_TARGET), u32(ped + PED_VEHICLE)
+			if not (FOOT_MODES[mode] or CAR_MODES[mode]) or target ~= ped and (target == 0 or target ~= vehicle) then
+				fp.base = nil
+				return
+			end
+			local inCar = vehicle ~= 0 and bit.band(u8(ped + PED_FLAGS), 1) ~= 0
+			local base = inCar and vehicle or ped
+			local pm, bm = u32(ped + PLACE_MATRIX), u32(base + PLACE_MATRIX)
+			if pm == 0 or bm == 0 then fp.base = nil return end
+			bm = floats(bm)
+			if fp.base ~= base then
+				-- Сели или вышли: продолжаем из той же точки, дальше её уточнит hideHead
+				local h = fp.base and fp.head
+				fp.head = nil
+				local l = h and toLocal(bm, h[1], h[2], h[3])
+				if not l or l[1]*l[1] + l[2]*l[2] + l[3]*l[3] > 9 then
+					l = toLocal(bm, toWorld(floats(pm), {0, 0.05, 0.65}))
+				end
+				fp.base, fp.eye = base, l
+			end
+
+			local m = floats(CAMERA + CAMERA_MATRIX)
+			local look = floats(cam + CAM_FRONT)
+			local front, up = { look[0], look[1], look[2] }, nil
+			if inCar and CAR_MODES[mode] then
+				local yaw, pitch = S.yaw, S.pitch
+				if u8(cam + CAM_LOOK) ~= 0 then yaw, pitch = math.pi, 0
+				elseif u8(cam + CAM_LOOK + 1) ~= 0 then yaw, pitch = math.pi/2, 0
+				elseif u8(cam + CAM_LOOK + 2) ~= 0 then yaw, pitch = -math.pi/2, 0 end
+				front, up = carView(bm, yaw, pitch)
+			end
+
+			-- Смещение вперёд - по взгляду, а не по корпусу: иначе, обернувшись, видно себя изнутри
+			local x, y, z = toWorld(bm, fp.eye)
+			fp.head = { x, y, z }
+			local flat = math.sqrt(front[1]*front[1] + front[2]*front[2])
+			if flat > 0.01 then
+				x, y = x + front[1]/flat*S.forward, y + front[2]/flat*S.forward
+			end
+			z = z + S.up
+			if x ~= x or y ~= y or z ~= z then fp.base = nil return end
+
+			local rw = u32(CAMERA + CAMERA_RW)
+			if rw == 0 then return end
+			local s = { cam = cam + CAM_FRONT, rw = rw, old = ffi.new("float[6]"), new = ffi.new("float[6]") }
+			ffi.copy(s.old, look, 24)
+			look[0], look[1], look[2], look[3], look[4], look[5] = front[1], front[2], front[3], x, y, z
+			ffi.copy(s.new, look, 24)
+			fp.saved = s
+			if up then
+				-- Как в CCamera::Process: "вправо" у камеры - Up x Front
+				m[0] = up[2]*front[3] - up[3]*front[2]
+				m[1] = up[3]*front[1] - up[1]*front[3]
+				m[2] = up[1]*front[2] - up[2]*front[1]
+				for i = 0, 2 do m[4+i], m[8+i] = front[i+1], up[i+1] end
+			end
+			m[12], m[13], m[14] = x, y, z
+			-- У игры есть и вторая копия - матрица самого объекта камеры
+			local place = u32(CAMERA + PLACE_MATRIX)
+			if place ~= 0 and place ~= CAMERA + CAMERA_MATRIX then
+				local p = floats(place)
+				for i = 0, 2 do p[i], p[4+i], p[8+i], p[12+i] = m[i], m[4+i], m[8+i], m[12+i] end
+			end
+			local near = floats(rw + RW_NEAR)[0]
+			if near > NEAR then
+				setNear(ptr(rw), NEAR)
+				s.near, s.nearNew = near, floats(rw + RW_NEAR)[0]
+			end
+			calcDerived(ptr(CAMERA), false, true)
+			copyToRw(ptr(CAMERA), false)
+		end
+
+		-- После PreRender кости уже стоят: запоминаем, где голова, и стягиваем её (вместе с аксессуарами) в точку
+		local head = ffi.new("float[3]")
+		local function hideHead()
+			if not fp.saved or S.ped == 0 then return end
+			getBonePosition(ptr(S.ped), head, 5, true)
+			local bm = u32(fp.base + PLACE_MATRIX)
+			if bm == 0 then return end
+			local l, eye = toLocal(floats(bm), head[0], head[1], head[2]), fp.eye
+			if l[1]*l[1] + l[2]*l[2] + l[3]*l[3] < 9 then -- NaN тоже не пройдёт
+				-- Плавно: при беге голова качается и ныряет вперёд
+				local k = 1 - math.exp(-floats(0xB7CB5C)[0]/50*8)
+				for i = 1, 3 do eye[i] = eye[i] + (l[i] - eye[i])*k end
+			end
+			local clump = u32(S.ped + 0x18)
+			local hier = clump ~= 0 and getHierarchy(ptr(clump)) or nil
+			if hier == nil then return end
+			local matrices = u32(tonumber(ffi.cast("uintptr_t", hier)) + 8)
+			if matrices == 0 then return end
+			for bone = 5, 8 do -- голова, брови, челюсть; шея остаётся, иначе пропадёт воротник
+				local i = getBoneIndex(hier, bone)
+				if i >= 0 then
+					local b = floats(matrices + i*0x40)
+					for axis = 0, 8, 4 do b[axis], b[axis+1], b[axis+2] = 0, 0, 0 end
+				end
+			end
+		end
+
+		local function guarded(f)
+			local ok, err = pcall(f)
+			if not ok then ffi.copy(S.error, tostring(err):sub(1, 255)) end -- в журнал напишет tick
+		end
+
+		local process = ffi.cast("void(__thiscall*)(void*)", S.process)
+		local preRender = ffi.cast("void(__cdecl*)()", S.preRender)
+		local function address(callback)
+			return tonumber(ffi.cast("uintptr_t", callback))
+		end
+		S.onProcess = address(ffi.cast("void(__thiscall*)(void*)", function(camera)
+			guarded(restore)
+			process(camera)
+			guarded(apply)
+		end))
+		S.onPreRender = address(ffi.cast("void(__cdecl*)()", function()
+			preRender()
+			guarded(hideHead)
+		end))
+		S.restore = address(ffi.cast("void(__cdecl*)()", function() guarded(restore) end))
+	end
+
+	local HOOK_SIG = 0x50465342
+	local u8, u32 = memory.getuint8, memory.getuint32
+
+	-- Вызов игры ведём через переходник "jmp [ячейка]". При выгрузке скрипта в ячейку возвращаем игру, а сам
+	-- переходник остаётся: на него мог встать чужой хук. Перед кодом: метка, исходный адрес, ячейка
+	local function hook(site)
+		if u8(site) ~= 0xE8 then return nil end
+		local target = (site + 5 + u32(site + 1)) % 0x100000000
+		local base = target - 12
+		if not isMemoryOk(base, 12) or u32(base) ~= HOOK_SIG then
+			local mem = ffi.C.VirtualAlloc(nil, 4096, MEM_COMMIT + MEM_RESERVE, 0x40)
+			if mem == nil then return nil end
+			base = tonumber(ffi.cast("uintptr_t", mem))
+			memory.setuint32(base, HOOK_SIG)
+			memory.setuint32(base + 4, target)
+			memory.setuint32(base + 8, target)
+			memory.setuint8(base + 12, 0xFF) -- jmp dword [base + 8]
+			memory.setuint8(base + 13, 0x25)
+			memory.setuint32(base + 14, base + 8)
+			memory.setuint32(site + 1, (base + 12 - site - 5) % 0x100000000, true)
+		end
+		return base
+	end
+
+	-- Ставим при первом включении: кто видом не пользуется, у того игра не тронута
+	local function install()
+		if fp.installed ~= nil then return fp.installed end
+		fp.installed = false
+		if u32(0x53C0FE) ~= 0xB6F028 then return false end -- mov ecx, TheCamera в CGame::Process
+		local process, preRender = hook(0x53C104), hook(0x53E9FE) -- CCamera::Process, CRenderer::PreRender
+		if not process or not preRender then return false end
+		S.process, S.preRender = u32(process + 4), u32(preRender + 4)
+
+		local lua = ffi.load("lua51")
+		local L = lua.sfrp_newstate()
+		if L == nil then return false end
+		lua.sfrp_openlibs(L)
+		local code = string.dump(native)
+		local failed = lua.sfrp_loadbuffer(L, code, #code, "=first person") ~= 0
+		if not failed then
+			lua.sfrp_pushnumber(L, tonumber(ffi.cast("uintptr_t", ffi.cast("void*", S))))
+			lua.sfrp_pushstring(L, SHARED)
+			failed = lua.sfrp_pcall(L, 2, 0, 0) ~= 0
+		end
+		if failed then
+			local err = lua.sfrp_tolstring(L, -1, nil)
+			log("first person: %s", err ~= nil and ffi.string(err) or "?")
+			lua.sfrp_close(L)
+			return false
+		end
+		fp.lua, fp.state = lua, L
+		fp.hooks = {
+			{ cell = process + 8, original = S.process, callback = S.onProcess },
+			{ cell = preRender + 8, original = S.preRender, callback = S.onPreRender },
+		}
+		fp.installed = true
+		return true
+	end
+
+	-- Пока вид выключен, игра наш код не вызывает
+	local function attach(on)
+		if not fp.state or fp.attached == on then return end
+		fp.attached = on
+		for _, h in ipairs(fp.hooks) do memory.setuint32(h.cell, on and h.callback or h.original) end
+		if not on then ffi.cast("void(__cdecl*)()", S.restore)() end
+	end
+
+	function fp.remove()
+		S.ped = 0
+		attach(false)
+		if fp.state then
+			fp.lua.sfrp_close(fp.state)
+			fp.state, fp.installed = nil, false
+		end
+	end
+
+	-- Первое лицо - ещё один шаг в круге камер GTA. Следим за дальностью, а не за клавишей: работает и с
+	-- переназначенной V. Игра на V уменьшает номер: пешком 3 (далеко), 2, 1, снова 3; в машине 3, 2, 1,
+	-- 0 (бампер), 5 (кинокамера), 3. Наш шаг - пешком после 1, в машине после бампера; под ним стоит 3
+	local function cycle(inCar)
+		local address = inCar and 0xB6F0DC or 0xB6F0F0 -- TheCamera: дальность в машине и пешком
+		local zoom, last = memory.getuint32(address), fp.zoomAt == address and fp.zoom or nil
+		if fp.on then
+			if not last then
+				memory.setuint32(address, 3) -- сели, вышли или вернулись к виду
+			elseif zoom ~= 3 then
+				fp.on = false
+				memory.setuint32(address, inCar and 5 or 3)
+			end
+		elseif inCar and zoom == 5 and (last == 0 or last == 1) or not inCar and zoom == 3 and last == 1 then
+			fp.on = true
+			memory.setuint32(address, 3)
+		end
+		fp.zoomAt, fp.zoom = address, memory.getuint32(address)
+	end
+
+	-- Каждый кадр до расчёта камеры. enabled - мы на сервере с поддержкой
+	function fp.tick(now, enabled)
+		S.ped = 0
+		if S.error[0] ~= 0 and fp.attached then
+			log("first person: %s", ffi.string(S.error))
+			SS.notify("Вид от первого лица отключён из-за ошибки.")
+			S.error[0], fp.on = 0, false
+		end
+		if cfg.fp_view == 0 then fp.on = false end
+		if not enabled or cfg.fp_view == 0 or SS.cam or not doesCharExist(PLAYER_PED) or isCharDead(PLAYER_PED) then
+			fp.zoomAt = nil
+			attach(false)
+			return
+		end
+		local inCar = isCharInAnyCar(PLAYER_PED)
+		cycle(inCar)
+		if not fp.on then
+			attach(false)
+			return
+		end
+		if not install() then
+			fp.on = false
+			setConfig("fp_view", 0)
+			SS.notify("Вид от первого лица недоступен в этой сборке игры.")
+			return
+		end
+		S.ped, S.yaw, S.pitch = getCharPointer(PLAYER_PED), fp.yaw, fp.pitch
+		S.forward, S.up = cfg.fp_forward/100, cfg.fp_up/100
+		attach(true)
+
+		-- В машине осматриваемся мышью сами: камера игры в это время летит за машиной
+		if not inCar then
+			fp.yaw, fp.pitch = 0, 0
+			return
+		end
+		local dx, dy = 0, 0
+		local flying = isCharInAnyHeli(PLAYER_PED) or isCharInAnyPlane(PLAYER_PED)
+		local mouseSteers = u8(flying and 0xC1CC03 or 0xC1CC02) ~= 0
+		if not mouseSteers and not sampIsCursorActive() and not (SS.open and (menuOpen[0] or SS.open[0] or SS.edit)) then
+			dx, dy = getPcMouseMovement()
+		end
+		if dx ~= 0 or dy ~= 0 then
+			local k = memory.getfloat(0xB6EC1C)*1.75 -- чувствительность мыши из настроек игры
+			fp.lookAt = now
+			fp.yaw = math.max(-2.6, math.min(2.6, fp.yaw - dx*k))
+			fp.pitch = math.max(-0.7, math.min(0.9, fp.pitch - dy*k))
+		elseif now - fp.lookAt > 1.5 and getCarSpeed(storeCarCharIsInNoSave(PLAYER_PED)) > 2 then
+			local k = math.exp(-memory.getfloat(0xB7CB5C)/50*3) -- поехали - взгляд возвращается на дорогу
+			fp.yaw, fp.pitch = fp.yaw*k, fp.pitch*k
+		end
+		S.yaw, S.pitch = fp.yaw, fp.pitch
+	end
+end
 
 do
 	local imgui                     -- mimgui; nil - меню нет
@@ -4173,6 +4796,8 @@ do
 		end
 		imgui.SetNextWindowSizeConstraints(v(width,0),v(width,sh-32))
 		local flags = imgui.WindowFlags.AlwaysAutoResize + imgui.WindowFlags.NoTitleBar + imgui.WindowFlags.NoCollapse
+		-- Для SS.tick: сам он ImGui не трогает - вне кадра (до первого открытия меню) это падение
+		UI.wantText = imgui.GetIO().WantTextInput
 		if not imgui.Begin(id,open,flags) then return false end
 		local pos, size = imgui.GetWindowPos(), imgui.GetWindowSize()
 		local x = math.max(16,math.min(pos.x,sw-size.x-16))
@@ -4248,6 +4873,17 @@ do
 			setConfig(key, on and 1 or 0)
 		end
 		return changed, on
+	end
+
+	-- Строка "действие - клавиша": нажать кнопку, затем клавишу. Ввод ловит SS.waitKey
+	function UI.key(label, name)
+		local waiting = SS.bind == name
+		imgui.AlignTextToFramePadding()
+		imgui.TextUnformatted(u8(label))
+		imgui.SameLine(240)
+		if UI.button((waiting and "Нажмите клавишу..." or SS.keyName(name)) .. "##key_" .. name, waiting and "accent" or nil, -1) then
+			SS.bind = not waiting and name or nil
+		end
 	end
 
 	-- Значение рядом с ползунком, чтобы оранжевый бегунок не закрывал цифры.
@@ -4419,7 +5055,11 @@ do
 			end
 		end
 		local size = string.format("%dx%d %s",w,h,cfg.ss_png == 1 and "PNG" or "JPEG")
-		local hint = u8("Alt + ЛКМ — сдвиг и размер    F11 Сохранить    F2 Меню    F9 Выход")
+		local hint = "Alt + ЛКМ — сдвиг и размер"
+		for _, k in ipairs({{"shot", "Сохранить"}, {"menu", "Меню"}, {"frame", "Выход"}}) do
+			if cfg["key_" .. k[1]] ~= 0 then hint = hint .. "    " .. SS.keyName(k[1]) .. " " .. k[2] end
+		end
+		hint = u8(hint)
 		local offset = imgui.CalcTextSize(size).x+16
 		local width = offset+imgui.CalcTextSize(hint).x+32
 		local hx = math.max(8,math.min(fx,sw-width-8))
@@ -4437,14 +5077,14 @@ do
 		if UI.window("##FastSS", SS.open, 600, "Fast", "SS",
 			string.format("%dx%d   X %d   Y %d   |   %s   |   screenshots",w,h,x,y,cfg.ss_png == 1 and "PNG" or "JPEG")) then
 			local column = math.floor((imgui.GetContentRegionAvail().x-16)/3)
-			if UI.button(SS.frame and "К рамке" or "Открыть рамку (F9)", "accent", column) then
+			if UI.button(SS.frame and "К рамке" or SS.keyLabel("Рамка", "frame"), "accent", column) then
 				if not SS.frame then SS.toggleFrame() end
 				SS.open[0] = false
 			end
 			imgui.SameLine()
-			if UI.button("Сохранить (F11)", "primary", column) then SS.shoot() end
+			if UI.button(SS.keyLabel("Сохранить", "shot"), "primary", column) then SS.shoot() end
 			imgui.SameLine()
-			if UI.button(SS.cam and "Выключить CamHunt" or "CamHunt (F3)", nil, -1) then SS.camera(not SS.cam) end
+			if UI.button(SS.cam and "Выключить CamHunt" or SS.keyLabel("CamHunt", "cam"), nil, -1) then SS.camera(not SS.cam) end
 			UI.wrap(u8("Alt + ЛКМ — переместить рамку. Потяните за угол, чтобы изменить размер."), true)
 			imgui.Separator()
 			local function slider(label, key, max)
@@ -4474,7 +5114,7 @@ do
 						setConfig("ss_frame_x",(sw-w)/2)
 						setConfig("ss_frame_y",(sh-h)/2)
 					end
-					configCheckbox("PNG вместо JPEG (F12)", "ss_png")
+					configCheckbox(SS.keyLabel("PNG вместо JPEG", "format"), "ss_png")
 					if cfg.ss_png == 0 then slider("Качество JPEG", "ss_quality") end
 					configCheckbox("Сетка третей", "ss_grid")
 					imgui.EndTabItem()
@@ -4519,8 +5159,25 @@ do
 					configCheckbox("Включать с рамкой", "ss_auto")
 					slider("Скорость", "ss_speed")
 					slider("Чувствительность", "ss_sensitivity")
-					UI.wrap(u8("F3 — камера, P — фиксация, мышь — обзор"))
+					UI.wrap(u8(SS.keyName("cam") .. " — камера, " .. SS.keyName("lock") .. " — фиксация, мышь — обзор"))
 					UI.wrap(u8("I / K — вперёд и назад, J / L — в стороны, O / U — вверх и вниз"))
+					imgui.EndTabItem()
+				end
+				if UI.tab("Клавиши") then
+					UI.key("Меню FastSS", "menu")
+					UI.key("Рамка", "frame")
+					UI.key("Сохранить снимок", "shot")
+					UI.key("CamHunt", "cam")
+					UI.key("Фиксация камеры", "lock")
+					UI.key("PNG / JPEG", "format")
+					UI.wrap(u8("Нажмите на кнопку, затем на клавишу. Backspace — убрать клавишу, повторное нажатие на кнопку — отмена."), true)
+					UI.wrap(u8("Клавиша не срабатывает? Её может перехватывать другая программа или скрипт, а на ноутбуке для F1–F12 бывает нужна Fn. Назначьте другую."), true)
+					if UI.button("Вернуть стандартные", nil, -1) then
+						SS.bind = nil
+						for key, spec in pairs(CONFIG) do
+							if key:find("^key_") then setConfig(key, spec[1]) end
+						end
+					end
 					imgui.EndTabItem()
 				end
 				imgui.EndTabBar()
@@ -4542,7 +5199,7 @@ do
 			end
 		end
 
-		if UI.button("FastSS   Снимки и камера (F2)", (updateVersion or updateStarted) and "accent" or "primary", -1) then
+		if UI.button(SS.keyLabel("FastSS   Снимки и камера", "menu"), (updateVersion or updateStarted) and "accent" or "primary", -1) then
 			menuOpen[0], SS.open[0] = false, true
 		end
 		local open = imgui.TreeNodeFlags.DefaultOpen
@@ -4554,6 +5211,13 @@ do
 			end
 			configSlider("Интенсивность", "density", "%d%%")
 			configSlider("Размер снежинок", "snow_size", "%d%%")
+		end
+
+		if UI.section("Вид от первого лица", open) then
+			configCheckbox("Первое лицо на клавише камеры (V)", "fp_view")
+			hint("Пешком — после самой близкой камеры, в машине — после вида с бампера.\nВ машине осматривайтесь мышью, Q и E — по сторонам.")
+			configSlider("Камера вперёд", "fp_forward", "%d см")
+			configSlider("Камера вверх", "fp_up", "%d см")
 		end
 
 		if UI.section("Синхронизация", open) then
@@ -4648,7 +5312,7 @@ do
 		end
 		if has(Skins.maps.FEATURE) and UI.section("Маппинг игроков") then
 			local maps = Skins.maps
-			UI.wrap(u8("Замена моделей и текстур карты, которую игроки загрузили на сайте."))
+			UI.wrap(u8("Замена моделей, текстур и коллизии карты, которую игроки загрузили на сайте."))
 			if not Skins.hasModloader() then
 				UI.wrap(u8("ModLoader не найден — маппинг не скачивается. Установите его в папку игры и перезапустите её."))
 			else
@@ -4672,7 +5336,7 @@ do
 					end
 					if toggled then maps.setEnabled(e.id,enabled) end
 					UI.wrap(u8(string.format("№ %d, ", e.id)) .. e.owner
-						.. u8(string.format(", %.1f МБ, файлов %d из %d", e.bytes / 1048576, e.have, #e.pc)), true)
+						.. u8(string.format(", %.1f МБ, файлов %d из %d", e.bytes / 1048576, e.have, #e.pc + #e.col)), true)
 				end
 				if maps.downloading() then
 					imgui.TextDisabled(u8("Скачивание..."))
@@ -4937,6 +5601,15 @@ end
 
 -- Скрипт выгружается (ошибка, Ctrl+R, выход) - возвращаем машинам исходный handling
 function onScriptTerminate(script, quitGame)
+	if script == thisScript() then
+		pcall(SS.fp.remove) -- и при выходе: игра ещё может нарисовать кадр, а Lua уже нет
+	end
+	if script == thisScript() and quitGame then
+		local ok, err = pcall(Skins.maps.installCollision)
+		if not ok then
+			log("maps: collision not installed: %s", tostring(err))
+		end
+	end
 	if script == thisScript() and not quitGame then
 		SS.reset()
 		Skins.vehicles.reset()
@@ -5028,6 +5701,7 @@ function main()
 			end
 			wasConnected = connected
 			hideRain(connected and serverFeatures ~= 0 and cfg.mode ~= SNOW_OFF)
+			SS.fp.tick(now, connected and serverFeatures ~= 0)
 
 			if paused or now < resumeUntil then
 				return
