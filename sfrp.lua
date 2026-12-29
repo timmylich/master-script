@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.6.0"
+local VERSION = "1.7.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -145,6 +145,48 @@ local function chat(text)
 	sampAddChatMessage(UI.prefix .. text, UI.accent)
 end
 
+-- История версий для /sfrp и окна после обновления: { версия, дата, изменения... }, новые сверху.
+-- Символы - только те, что знает u8() в меню: без кавычек-ёлочек и многоточия одним знаком
+UI.changelog = {
+	{ "1.7.0", "29.12.2026",
+		"История обновлений в /sfrp и окно с изменениями после обновления.",
+		"Меню больше не требует ставить mimgui вручную: скрипт скачает его сам.",
+		"FastSS показывает, в какую папку сохраняются снимки.",
+		"Транспорт игроков: исправлено снятие модели с машины, из-за него игра могла закрыться с ошибкой.",
+		"Транспорт игроков: открывающиеся фары с отрицательным углом больше не крутятся по кругу.",
+		"Проверка обновлений и загрузка файлов больше не срываются из-за чтения недописанного файла.",
+		"Если обновление не скачалось, кнопку можно нажать ещё раз.",
+		"Маппинг: сообщение о загрузке приходит, только когда скачано всё." },
+	{ "1.6.0", "28.12.2026",
+		"Вид от первого лица: ещё один шаг камеры на V, пешком и в машине.",
+		"Маппинг игроков: паки с коллизией.",
+		"FastSS: клавиши можно поменять, они работают и при открытых меню." },
+	{ "1.5.0", "23.12.2026",
+		"FastSS: снимки с чатом, рамка, фильтры чата и свободная камера.",
+		"Новый дизайн меню.",
+		"Обновление скрипта ждёт конца загрузок и больше не роняет MoonLoader." },
+	{ "1.4.0", "15.12.2026",
+		"Транспорт игроков: свои модели машин, открывающиеся фары и свет." },
+	{ "1.3.0", "04.12.2026",
+		"Маппинг игроков: свои модели и текстуры карты." },
+	{ "1.2.3", "27.11.2026",
+		"Исправлено падение игры из-за скинов игроков." },
+	{ "1.2.2", "27.11.2026",
+		"Исправлен запуск скрипта." },
+	{ "1.2.1", "27.11.2026",
+		"Скины игроков хранятся в modloader\\sfrp-skins, исправлена их загрузка." },
+	{ "1.2.0", "27.11.2026",
+		"Скины игроков: свои модели, загруженные на сайте." },
+	{ "1.1.0", "23.11.2026",
+		"Снег.",
+		"Меню /sfrp с настройками.",
+		"Обновление скрипта прямо из игры.",
+		"Трассера не пропадают при повороте камеры." },
+	{ "1.0.0", "11.11.2026",
+		"Первая версия: значок набора текста, трассера выстрелов, handling и тонировка из СТО." },
+}
+assert(UI.changelog[1][1] == VERSION, "changelog: no entry for " .. VERSION)
+
 ------------------------------------------------------------------------------------------
 -- Настройки игрока: moonloader/config/sfrp.ini, строки key=value. Меняются в /sfrp
 ------------------------------------------------------------------------------------------
@@ -165,6 +207,7 @@ local CONFIG = {
 	tracers = { 0, 0, 1 },                  -- трассера выстрелов (/tracers)
 	join_info = { 1, 0, 1 },                -- сообщение о скрипте после входа
 	check_updates = { 1, 0, 1 },
+	seen_version = { 0, 0, 1e9 },           -- versionCode, изменения которой игрок уже видел (UI.showNews)
 	skins_mode = { 3, 0, 3 },              -- скины игроков: 0 - выключены, 1 - качать все, 2 - только нужные, 3 - спросить
 	vehicles_mode = { 2, 0, 3 },             -- транспорт игроков: отключается в /sfrp
 	maps_mode = { 2, 0, 2 },                -- маппинг игроков: 0 - выключен, 1 - качать и показывать, 2 - спросить
@@ -216,6 +259,7 @@ end
 local function loadConfig()
 	local f = io.open(CONFIG_PATH, "r")
 	if not f then
+		setConfig("seen_version", versionCode(VERSION)) -- первая установка, а не обновление
 		return
 	end
 	for key, value in f:read("*a"):gmatch("([%w_]+)%s*=%s*([^\r\n]+)") do
@@ -1333,18 +1377,27 @@ UI.files = {
 	["Manrope-OFL.txt"] = "58172e0c0fac2cda8a37b348164bb55e44b0e69051e557e92b1d3f6910141f7b",
 }
 
+-- mimgui 1.7.0 (THE-FYP, MIT) - копия официального выпуска, lib/mimgui в репозитории
+UI.mimgui = {
+	["cdefs.lua"] = "8e5d3488f23c446a6a8a61b6b0ecc25cc38f326257b14801023bfad3bf650a7e",
+	["cimguidx9.dll"] = "1a7a059974c33095edc2f2da880d7c79c99d7e3b3c189e2f51036bb7e519d88b",
+	["dx9.lua"] = "32904fdf0d1c8ecf6842df2c6feac94545cdf1c98631e174f0ccd50f37185f38",
+	["imgui.lua"] = "dac0e8cad50f766f8284a6bfeccb9ce275aa809d842e90ce81de52991cd87e9a",
+	["init.lua"] = "9df73262d77abce0970d409f599e1bd02cecbeb8bd1629027796d74454ed3efd",
+}
+
 function UI.verified(path, name)
 	local file = io.open(path, "rb")
 	if not file then return false end
-	local data = file:read(128 * 1024 + 1)
+	local data = file:read(1024 * 1024 + 1)
 	file:close()
-	if not data or #data > 128 * 1024 then return false end
+	if not data or #data > 1024 * 1024 then return false end
 	if name == "Manrope-OFL.txt" then data = data:gsub("\r\n", "\n") end
 	local ok, crypt = pcall(ffi.load, "crypt32")
 	local digest, size = ffi.new("uint8_t[32]"), ffi.new("unsigned long[1]", 32)
 	if not ok or crypt.CryptHashCertificate(0, 0x800c, 0, data, #data, digest, size) == 0 then return false end
 	local hex = ffi.string(digest, 32):gsub(".", function(c) return string.format("%02x", c:byte()) end)
-	return hex == UI.files[name]
+	return hex == (UI.files[name] or UI.mimgui[name])
 end
 
 -- Колбэк загрузки, пришедший в уже выгруженный скрипт, роняет MoonLoader. Поэтому:
@@ -1366,12 +1419,21 @@ function UI.pumpDownloads(now)
 		UI.active[job] = true
 		downloadUrlToFile(job.url, job.path, function(id, status)
 			local stop = updateReady and updateReady.path ~= job.path
-			if stop or status == dlstatus.STATUSEX_ENDDOWNLOAD then
+			local final = status == dlstatus.STATUSEX_ENDDOWNLOAD
+			if stop or final then
 				UI.active[job] = nil
 				UI.endedAt = localClock()
 			end
 			if stop then
 				return false        -- прервать загрузку
+			end
+			-- ENDDOWNLOADDATA бывает раньше, чем файл дописан: отдаём его, только когда загрузка закончилась
+			if status == dlstatus.STATUS_ENDDOWNLOADDATA then
+				job.done = true
+				return
+			end
+			if final and job.done then
+				job.callback(id, dlstatus.STATUS_ENDDOWNLOADDATA)
 			end
 			return job.callback(id, status)
 		end)
@@ -1682,12 +1744,12 @@ do
 			local id = tonumber(k:match("^(%d+)_"))
 			local e = manifest[id]
 			if e and key(e.id, e.rev) == k and not cached(e) and not active[k] then
-				active[k] = { started = now, left = 2 }
+				local a = { started = now, left = 2 }
+				active[k] = a
 				Skins.downloading = Skins.downloading + 1
 				local function part(ok)
-					local a = active[k]
-					if not a then
-						return
+					if active[k] ~= a then
+						return              -- не уложилась в DOWNLOAD_TIMEOUT, файл уже качается заново
 					end
 					a.left = a.left - 1
 					if not ok then
@@ -1902,6 +1964,8 @@ do
 		local version = raknetBitStreamReadInt32(bs)
 		if version ~= Skins.manifestVersion or Skins.total == 0 then
 			Skins.fetchManifest()
+		else
+			report() -- новый сеанс: сервер ещё не знает, что скачано
 		end
 	end
 
@@ -1917,6 +1981,7 @@ do
 		assigned = {}
 		queue = {}
 		prompted = false
+		Skins.dialogOpen = false
 		reported = ""
 	end
 
@@ -2360,8 +2425,7 @@ do
 				if match then
 					local saved = s.frames[f]
 					if not saved then
-						-- GTA ????? ???????? ?????? ???????? ????? ??? ??????????? ??????.
-						-- ???????? ????? ?????? ???????? ? ?????????? ?????.
+						-- Поворот анимируемых узлов пишет сама GTA: от матрицы покоя берём только положение.
 						local world = onWheel and not wheel and i == 1 and parent or layout.world[match]
 						local m = relative(world, parent)
 						if not m then return false end
@@ -2533,6 +2597,7 @@ do
 			return true
 		end
 
+		local releaseFull
 		local function release(id)
 			local s = applied[id]
 			if not s then return end
@@ -2738,7 +2803,7 @@ do
 				local target = on and p.max or 0
 				local d = target - p.angle
 				if d ~= 0 then
-					local delta = p.speed * step * (d > 0 and 1 or -1) * (p.max < 0 and -1 or 1)
+					local delta = p.speed * step * (d > 0 and 1 or -1)
 					p.angle = (math.abs(delta) >= math.abs(d)) and target or p.angle + delta
 					local o, m = p.orig, ffi.cast("float*", p.frame + 0x10)
 					local c, sn = math.cos(p.angle), math.sin(p.angle)
@@ -2755,7 +2820,7 @@ do
 			end
 		end
 
-		local function releaseFull(id, s)
+		function releaseFull(id, s)
 			preRenderSet(s.car, 0, 0)
 			local car, base, handle = getVehicle(id)
 			if s.inst ~= 0 and car ~= 0 and car == s.car and base == s.base and handle == s.handle
@@ -3383,6 +3448,7 @@ do
 	-- Можно звать сколько угодно раз: занятый файл переложит следующий вызов
 	local function sync()
 		maps.queue = {}
+		maps.failed = false
 		if not Skins.hasModloader() then
 			return
 		end
@@ -3547,26 +3613,17 @@ do
 		makeDirs(job.tmp)
 		os.remove(job.tmp)
 		UI.download(job.url, job.tmp, function(_, status)
-			-- ENDDOWNLOADDATA бывает раньше, чем файл дописан: окончательно - только на STATUSEX_ENDDOWNLOAD
-			local final = status == dlstatus.STATUSEX_ENDDOWNLOAD
-			if not final and (status ~= dlstatus.STATUS_ENDDOWNLOADDATA or fileSize(job.tmp) ~= job.size) then
+			if status ~= dlstatus.STATUSEX_ENDDOWNLOAD or active ~= mine then
 				return
 			end
-			if active ~= mine then
-				return
-			end
-			if fileSize(job.tmp) == job.size then
-				local off = job.tmp:gsub("%.part$", "")
-				move(job.tmp, off)
-				mine.done = true        -- в modloader переложит sync() в основном потоке
+			active = nil
+			if fileSize(job.tmp) == job.size and move(job.tmp, (job.tmp:gsub("%.part$", ""))) then
+				maps.finished = true    -- в modloader переложит sync() в основном потоке
 			else
 				os.remove(job.tmp)
 				log("map %s: download failed", job.url)
+				maps.failed = true
 				maps.retryAt = os.clock() + 15      -- не скачалось - попробуем ещё раз
-			end
-			if active == mine then
-				active = nil
-				maps.finished = maps.finished or mine.done
 			end
 		end)
 	end
@@ -3576,7 +3633,7 @@ do
 	end
 
 	function maps.reset()
-		prompted = false
+		prompted, dialogOpen = false, false
 	end
 
 	function maps.process(now)
@@ -3617,6 +3674,7 @@ do
 
 		if active and now - active.started > DOWNLOAD_TIMEOUT then
 			active = nil
+			maps.failed = true
 			maps.retryAt = os.clock() + 15
 		end
 		if maps.retryAt and os.clock() >= maps.retryAt and not active and #maps.queue == 0 then
@@ -3629,7 +3687,7 @@ do
 		end
 		if not active and #maps.queue > 0 then
 			startDownload(now)
-		elseif maps.wasDownloading and not active then
+		elseif maps.wasDownloading and not active and not maps.failed then
 			chat("Маппинг игроков скачан. Он появится после " .. hl("перезапуска игры") .. " (или сразу, если ModLoader обновит его сам).")
 		end
 		maps.wasDownloading = maps.downloading()
@@ -3637,7 +3695,7 @@ do
 end
 
 ------------------------------------------------------------------------------------------
--- Меню /sfrp (mimgui; без него команда пишет в чат, что меню нет).
+-- Меню /sfrp (mimgui; если его нет, скрипт ставит его сам - UI.installMimgui).
 -- Строки ImGui - UTF-8, а скрипт в CP1251: перевод через u8().
 ------------------------------------------------------------------------------------------
 
@@ -3739,6 +3797,8 @@ function SS.bounds(sw, sh)
 	return math.min(sw-w, cfg.ss_frame_x), math.min(sh-h, cfg.ss_frame_y), w, h
 end
 
+SS.dir = getGameDirectory() .. "\\screenshots"
+
 function SS.capture()
 	local device = ffi.cast("void***", getD3DDevicePtr())
 	assert(device ~= nil, "D3D9")
@@ -3781,14 +3841,13 @@ function SS.capture()
 		local rect = ffi.new("SSRect")
 		assert(method(sys, 13, ",SSRect*,void*,unsigned")(sys, rect, nil, 16) == 0, "LockRect")
 		locked = sys
-		local dir = getGameDirectory() .. "\\screenshots"
-		createDirectory(dir)
+		createDirectory(SS.dir)
 		local png = cfg.ss_png == 1
 		local name = os.date("sa_%Y%m%d_%H%M%S_") .. tostring(getGameTimer()) .. (png and ".png" or ".jpg")
 		local x, y, w, h = SS.bounds(d.width, d.height)
 		assert(rect.pixels ~= nil and rect.pitch >= d.width*4, "back buffer pitch")
 		rect.pixels = rect.pixels + y*rect.pitch + x*4
-		SS.encode(rect, w, h, png, cfg.ss_quality, dir .. "\\" .. name)
+		SS.encode(rect, w, h, png, cfg.ss_quality, SS.dir .. "\\" .. name)
 		SS.last = name
 	end)
 	if locked then method(locked, 14, "")(locked) end
@@ -4100,7 +4159,7 @@ function SS.stopDrag()
 end
 
 function SS.notify(text, success)
-	SS.notice, SS.untilTime, SS.success = text, localClock() + 4, success
+	SS.notice, SS.untilTime, SS.success = text, localClock() + (success and 8 or 4), success
 end
 
 function SS.toggleFrame()
@@ -4123,10 +4182,19 @@ function SS.reset()
 	if isSampAvailable() then SS.syncChat() else SS.mode = nil end
 end
 
+-- Открыто ли какое-нибудь окно скрипта
+function SS.menus()
+	return SS.open and (menuOpen[0] or SS.open[0] or UI.news[0])
+end
+
+function SS.closeMenus()
+	menuOpen[0], SS.open[0], UI.news[0] = false, false, false
+end
+
 function SS.shoot()
 	if SS.pending then return end
 	SS.stopDrag()
-	menuOpen[0], SS.open[0] = false, false
+	SS.closeMenus()
 	SS.pending, SS.ready, SS.at = 2, false, localClock()
 	SS.syncChat()
 end
@@ -4140,7 +4208,7 @@ function SS.present()
 	SS.pending = nil
 	SS.syncChat()
 	if not ok then log("FastSS: %s", tostring(err)) end
-	SS.notify(ok and "Сохранено в screenshots\\" .. SS.last or "FastSS Не удалось сделать снимок.", ok)
+	SS.notify(ok and "Сохранено: " .. SS.dir .. "\\" .. SS.last or "FastSS Не удалось сделать снимок.", ok)
 end
 
 function SS.move(x, y)
@@ -4203,7 +4271,7 @@ function SS.tick(now)
 		SS.notify("Время ожидания снимка истекло.")
 	end
 	local busy = sampIsChatInputActive() or sampIsDialogActive() or sampIsScoreboardOpen() or isSampfuncsConsoleActive()
-	local menus = SS.open and (menuOpen[0] or SS.open[0])
+	local menus = SS.menus()
 	if not menus then SS.bind, UI.wantText = nil, false end
 	if SS.bind then return SS.waitKey() end
 	-- F1-F24 работают и при курсоре другого скрипта или сервера, буквы - нет: ими могут печатать.
@@ -4216,7 +4284,7 @@ function SS.tick(now)
 			and (free or key >= 0x70 and key <= 0x87) and wasKeyPressed(key)
 	end
 	if not SS.open then
-		if pressed("menu") or pressed("frame") then toggleMenu() end -- напишет, что нужен mimgui
+		if pressed("menu") or pressed("frame") then toggleMenu() end -- поставит mimgui
 		return
 	end
 	if pressed("menu") then
@@ -4225,7 +4293,7 @@ function SS.tick(now)
 	end
 	if pressed("frame") then
 		if not (menus and SS.frame) then SS.toggleFrame() end
-		menuOpen[0], SS.open[0] = false, false
+		SS.closeMenus()
 	end
 	if pressed("cam") then SS.camera(not SS.cam) end
 	if pressed("format") then
@@ -4238,9 +4306,9 @@ function SS.tick(now)
 		SS.cam.lock = not SS.cam.lock
 	end
 	if pressed("shot") then SS.shoot() end
-	SS.edit = SS.frame and not busy and not menuOpen[0] and not SS.open[0] and not SS.pending and isKeyDown(0x12)
+	SS.edit = SS.frame and not busy and not SS.menus() and not SS.pending and isKeyDown(0x12)
 	if not SS.edit and SS.drag then SS.stopDrag() end
-	local blocked = busy or menuOpen[0] or SS.open[0] or SS.pending or SS.edit or sampIsCursorActive()
+	local blocked = busy or SS.menus() or SS.pending or SS.edit or sampIsCursorActive()
 	if not blocked and SS.frame then
 		local step, x, y = cfg.ss_step, cfg.ss_x, cfg.ss_y
 		if wasKeyPressed(37) then SS.move(x-step, y) end
@@ -4639,7 +4707,7 @@ do
 		local dx, dy = 0, 0
 		local flying = isCharInAnyHeli(PLAYER_PED) or isCharInAnyPlane(PLAYER_PED)
 		local mouseSteers = u8(flying and 0xC1CC03 or 0xC1CC02) ~= 0
-		if not mouseSteers and not sampIsCursorActive() and not (SS.open and (menuOpen[0] or SS.open[0] or SS.edit)) then
+		if not mouseSteers and not sampIsCursorActive() and not SS.menus() and not SS.edit then
 			dx, dy = getPcMouseMovement()
 		end
 		if dx ~= 0 or dy ~= 0 then
@@ -4980,7 +5048,7 @@ do
 		local function drawNotice()
 			if not SS.notice or SS.pending then return end
 			local label = u8(SS.notice)
-			local px, py = sw-imgui.CalcTextSize(label).x-48, sh-56
+			local px, py = math.max(8,sw-imgui.CalcTextSize(label).x-48), sh-56
 			dl:AddRectFilled(v(px,py),v(sw-16,py+40),ink.panel,9)
 			dl:AddRectFilled(v(px+8,py),v(sw-24,py+2),SS.success and ink.success or ink.failure)
 			dl:AddText(v(px+16,py+11),ink.text,label)
@@ -5061,13 +5129,15 @@ do
 		end
 		hint = u8(hint)
 		local offset = imgui.CalcTextSize(size).x+16
-		local width = offset+imgui.CalcTextSize(hint).x+32
+		local folder = u8("Снимки сохраняются в " .. SS.dir)
+		local width = math.max(offset+imgui.CalcTextSize(hint).x, imgui.CalcTextSize(folder).x)+32
 		local hx = math.max(8,math.min(fx,sw-width-8))
-		local hy = bottom+48 <= sh and bottom+8 or fy >= 48 and fy-44 or sh-44
-		if SS.notice and hy+36 > sh-64 and hx+width > sw-imgui.CalcTextSize(u8(SS.notice)).x-56 then hy = sh-100 end
-		dl:AddRectFilled(v(hx,hy),v(hx+width,hy+36),ink.panel,9)
+		local hy = bottom+70 <= sh and bottom+8 or fy >= 70 and fy-66 or sh-66
+		if SS.notice and hy+58 > sh-64 and hx+width > sw-imgui.CalcTextSize(u8(SS.notice)).x-56 then hy = sh-122 end
+		dl:AddRectFilled(v(hx,hy),v(hx+width,hy+58),ink.panel,9)
 		dl:AddText(v(hx+16,hy+9),ink.accent,size)
 		dl:AddText(v(hx+16+offset,hy+9),ink.text,hint)
+		dl:AddText(v(hx+16,hy+31),ink.text,folder)
 		drawNotice()
 	end
 
@@ -5075,7 +5145,7 @@ do
 		local sw, sh = getScreenResolution()
 		local x,y,w,h = SS.bounds(sw,sh)
 		if UI.window("##FastSS", SS.open, 600, "Fast", "SS",
-			string.format("%dx%d   X %d   Y %d   |   %s   |   screenshots",w,h,x,y,cfg.ss_png == 1 and "PNG" or "JPEG")) then
+			string.format("%dx%d   X %d   Y %d   |   %s",w,h,x,y,cfg.ss_png == 1 and "PNG" or "JPEG")) then
 			local column = math.floor((imgui.GetContentRegionAvail().x-16)/3)
 			if UI.button(SS.frame and "К рамке" or SS.keyLabel("Рамка", "frame"), "accent", column) then
 				if not SS.frame then SS.toggleFrame() end
@@ -5086,6 +5156,7 @@ do
 			imgui.SameLine()
 			if UI.button(SS.cam and "Выключить CamHunt" or SS.keyLabel("CamHunt", "cam"), nil, -1) then SS.camera(not SS.cam) end
 			UI.wrap(u8("Alt + ЛКМ — переместить рамку. Потяните за угол, чтобы изменить размер."), true)
+			UI.wrap(u8("Снимки сохраняются в " .. SS.dir), true)
 			imgui.Separator()
 			local function slider(label, key, max)
 				configSlider(label,key,nil,max)
@@ -5187,14 +5258,59 @@ do
 		if cfgDirtyAt then saveConfig() end
 	end
 
+	-- Изменения версий новее from (versionCode)
+	local function drawChangelog(from)
+		for _, e in ipairs(UI.changelog) do
+			if versionCode(e[1]) > from then
+				imgui.PushFont(UI.sectionFont)
+				imgui.TextUnformatted(e[1])
+				imgui.PopFont()
+				imgui.SameLine()
+				imgui.TextDisabled(e[2])
+				for i = 3, #e do
+					UI.wrap(u8("— " .. e[i]))
+				end
+			end
+		end
+	end
+
+	local function drawNews()
+		if UI.window("##news", UI.news, 480, "master-", "script", u8("Скрипт обновлён до версии ") .. VERSION) then
+			drawChangelog(UI.newsFrom)
+			UI.wrap(u8("Прошлые обновления: /sfrp -> История обновлений."), true)
+			if UI.button("Понятно", "primary", -1) then
+				UI.news[0] = false
+			end
+		end
+		imgui.End()
+	end
+
+	-- Окно с изменениями, один раз после обновления. false - игрок занят, спросить позже
+	function UI.showNews()
+		local current, seen = versionCode(VERSION), cfg.seen_version
+		if seen >= current or not UI.news then
+			return true
+		end
+		if sampIsChatInputActive() or sampIsDialogActive() or sampIsScoreboardOpen() or sampIsCursorActive() or isSampfuncsConsoleActive()
+			or SS.menus() or SS.frame or SS.pending or SS.cam or isKeyDown(1) or isKeyDown(2) then
+			return false                -- и не посреди стрельбы: окно забирает мышь
+		end
+		UI.newsFrom = seen > 0 and seen or current - 1 -- до 1.7.0 версию не запоминали: только последние изменения
+		setConfig("seen_version", current)
+		saveConfig()
+		UI.news[0] = true
+		return true
+	end
+
 	local function drawMenu()
 		if not UI.window("##sfrp", menuOpen, 480, "Brentwood ", "Project", u8("Настройки, версия ") .. VERSION) then
 			imgui.End()
 			return
 		end
 		if updateVersion or updateStarted then
-			local label = updateStarted and "Скачивание..." or "Обновить скрипт до " .. updateVersion
-			if UI.button(label, updateStarted and "busy" or "primary", -1) then
+			local busy = updateReady or updateStarted and localClock() - updateStarted < UPDATE_TIMEOUT
+			local label = busy and "Скачивание..." or "Обновить скрипт до " .. updateVersion
+			if UI.button(label, busy and "busy" or "primary", -1) then
 				startUpdate()
 			end
 		end
@@ -5353,6 +5469,10 @@ do
 			end
 		end
 
+		if UI.section("История обновлений") then
+			drawChangelog(0)
+		end
+
 		if UI.section("Прочее") then
 			configCheckbox("Сообщение о скрипте после входа", "join_info")
 			configCheckbox("Проверять обновления", "check_updates")
@@ -5385,6 +5505,7 @@ do
 
 		imgui.OnInitialize(applyMenuStyle)
 		SS.open = imgui.new.bool(false)
+		UI.news = imgui.new.bool(false)
 		SS.messagePrefix = UI.prefix .. "FastSS "
 		local overlay
 		overlay = imgui.OnFrame(function()
@@ -5395,13 +5516,85 @@ do
 		overlay.HideCursor = true
 		imgui.OnFrame(function() return menuOpen[0] end, drawMenu)
 		imgui.OnFrame(function() return SS.open[0] end, SS.settings)
+		imgui.OnFrame(function() return UI.news[0] end, drawNews)
 		-- Registered after mimgui so the filtered chat is already in the back buffer.
 		addEventHandler("onD3DPresent", SS.present)
 	end
 
+	-- mimgui нет или он не запустился: скачиваем в moonloader/lib/mimgui. Файлы кладём, только когда
+	-- проверены все, рабочий mimgui другой версии не трогаем. false - уже скачивается
+	function UI.installMimgui()
+		local now = localClock()
+		if UI.mimguiReady or UI.mimguiAt and now - UI.mimguiAt < 60 then
+			return false
+		end
+		UI.mimguiAt = now
+		local lib = getWorkingDirectory() .. "\\lib"
+		local dir = lib .. "\\mimgui\\"
+		createDirectory(lib)
+		createDirectory(dir)
+		local url = SCRIPT_URL:gsub("sfrp%.lua$", "lib/mimgui/")
+		local missing, left = {}, 0
+		for name in pairs(UI.mimgui) do
+			if not UI.verified(dir .. name, name) then
+				missing[#missing + 1] = name
+			end
+		end
+		left = #missing
+		if left == 0 then
+			UI.mimguiReady = "installed"
+		end
+		for _, name in ipairs(missing) do
+			local tmp = dir .. name .. ".part"
+			os.remove(tmp)
+			UI.download(url .. name, tmp, function(_, status)
+				if status ~= dlstatus.STATUSEX_ENDDOWNLOAD then
+					return
+				end
+				left = left - 1
+				if left > 0 then
+					return
+				end
+				local ok = true
+				for _, file in ipairs(missing) do
+					ok = ok and UI.verified(dir .. file .. ".part", file)
+				end
+				for _, file in ipairs(missing) do
+					if ok then
+						os.remove(dir .. file)
+						ok = os.rename(dir .. file .. ".part", dir .. file)
+					end
+					os.remove(dir .. file .. ".part")
+				end
+				UI.mimguiReady = ok and "installed" or "failed" -- дальше - в основном потоке
+			end)
+		end
+		return true
+	end
+
+	-- Каждый кадр на сервере с поддержкой, пока меню нет
+	function UI.waitMimgui()
+		if not UI.mimguiAt then
+			UI.installMimgui()
+		end
+		local ready = UI.mimguiReady
+		if not ready then
+			return
+		end
+		UI.mimguiReady, UI.mimguiAt = nil, -math.huge
+		if ready == "installed" then
+			initMenu()
+			chat(imgui and "Меню готово: " .. hl("/sfrp") .. "."
+				or "Меню не запустилось: перезапустите игру. Не помогло - установите " .. hl("Visual C++ 2015-2022 x86") .. " и " .. hl("DirectX 9") .. ".")
+		else
+			chat("Не удалось скачать " .. hl("mimgui") .. " для меню. Повторить: " .. hl("/sfrp") .. ".")
+		end
+	end
+
 	function toggleMenu()
 		if not imgui then
-			chat("Меню недоступно: установите " .. hl("mimgui") .. " в moonloader/lib.")
+			UI.installMimgui()
+			chat("Для меню скачивается " .. hl("mimgui") .. ", подождите несколько секунд.")
 			return
 		end
 		SS.open[0] = false
@@ -5610,15 +5803,15 @@ function onScriptTerminate(script, quitGame)
 			log("maps: collision not installed: %s", tostring(err))
 		end
 	end
+	if script == thisScript() and cfgDirtyAt then
+		saveConfig()
+	end
 	if script == thisScript() and not quitGame then
 		SS.reset()
 		Skins.vehicles.reset()
 		detachAll()
 		clearTint()
 		hideRain(false)
-		if cfgDirtyAt then
-			saveConfig()
-		end
 	end
 end
 
@@ -5655,6 +5848,7 @@ function main()
 	local updateNotified = false
 
 	local wasConnected = false
+	local newsAt                -- когда показать изменения после обновления
 	local infoAt                -- когда написать в чат о скрипте (после входа)
 	local lastTick = localClock()
 	local resumeUntil = 0
@@ -5698,6 +5892,7 @@ function main()
 				resetSession()
 				sendHello()
 				infoAt = now + INFO_DELAY
+				newsAt = now + 60
 			end
 			wasConnected = connected
 			hideRain(connected and serverFeatures ~= 0 and cfg.mode ~= SNOW_OFF)
@@ -5718,6 +5913,9 @@ function main()
 					log("FastSS: %s", tostring(errSS))
 				end
 			end
+			if serverFeatures ~= 0 and not SS.open then
+				UI.waitMimgui()
+			end
 			if not versionChecked and cfg.check_updates == 1 and now - started >= VERSION_CHECK_DELAY then
 				versionChecked = true
 				checkVersion()
@@ -5727,6 +5925,9 @@ function main()
 				if serverFeatures ~= 0 and cfg.join_info == 1 then
 					chat(string.format("Скрипт %s | Версия: %s | Настройки: %s", hl("master-script"), hl(VERSION), hl("/sfrp")))
 				end
+			end
+			if newsAt and now >= newsAt and serverFeatures ~= 0 and UI.showNews() then
+				newsAt = nil
 			end
 			-- Только на нашем сервере (он ответил на приветствие)
 			if updateVersion and not updateNotified and serverFeatures ~= 0 then
