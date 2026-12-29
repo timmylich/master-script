@@ -21,7 +21,7 @@ local VERSION = "1.7.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
-local INFO_DELAY = 30.0         -- с после входа: сообщение о скрипте и /sfrp
+local INFO_DELAY = 30.0         -- с после входа: сообщение о скрипте и /bwp
 
 script_version(VERSION)
 script_description("Server-driven client features: typing icon, shot tracers, per-vehicle handling, window tint")
@@ -145,11 +145,12 @@ local function chat(text)
 	sampAddChatMessage(UI.prefix .. text, UI.accent)
 end
 
--- История версий для /sfrp и окна после обновления: { версия, дата, изменения... }, новые сверху.
+-- История версий для /bwp и окна после обновления: { версия, дата, изменения... }, новые сверху.
 -- Символы - только те, что знает u8() в меню: без кавычек-ёлочек и многоточия одним знаком
 UI.changelog = {
 	{ "1.7.0", "29.12.2026",
-		"История обновлений в /sfrp и окно с изменениями после обновления.",
+		"Меню открывается командой /bwp. Прежние /sfrp и /hudedit тоже работают.",
+		"История обновлений в /bwp и окно с изменениями после обновления.",
 		"Меню больше не требует ставить mimgui вручную: скрипт скачает его сам.",
 		"FastSS показывает, в какую папку сохраняются снимки.",
 		"Транспорт игроков: исправлено снятие модели с машины, из-за него игра могла закрыться с ошибкой.",
@@ -188,7 +189,7 @@ UI.changelog = {
 assert(UI.changelog[1][1] == VERSION, "changelog: no entry for " .. VERSION)
 
 ------------------------------------------------------------------------------------------
--- Настройки игрока: moonloader/config/sfrp.ini, строки key=value. Меняются в /sfrp
+-- Настройки игрока: moonloader/config/sfrp.ini, строки key=value. Меняются в /bwp
 ------------------------------------------------------------------------------------------
 
 local CONFIG_PATH = getWorkingDirectory() .. "\\config\\sfrp.ini"
@@ -209,7 +210,7 @@ local CONFIG = {
 	check_updates = { 1, 0, 1 },
 	seen_version = { 0, 0, 1e9 },           -- versionCode, изменения которой игрок уже видел (UI.showNews)
 	skins_mode = { 3, 0, 3 },              -- скины игроков: 0 - выключены, 1 - качать все, 2 - только нужные, 3 - спросить
-	vehicles_mode = { 2, 0, 3 },             -- транспорт игроков: отключается в /sfrp
+	vehicles_mode = { 2, 0, 3 },             -- транспорт игроков: отключается в /bwp
 	maps_mode = { 2, 0, 2 },                -- маппинг игроков: 0 - выключен, 1 - качать и показывать, 2 - спросить
 	tracer_life = { 30, 1, 600 },           -- с
 	tracer_max = { 300, 10, 2000 },
@@ -1318,7 +1319,7 @@ do
 		local rgb = math.floor(235 * light) * 0x10101
 		local _, sh = getScreenResolution()
 		local scale = sh * 0.35     -- метры -> пиксели на расстоянии 1 м (FOV ~70)
-		local k = cfg.snow_size / 100  -- размер из /sfrp
+		local k = cfg.snow_size / 100  -- размер из /bwp
 
 		for i = 1, active do
 			local f = flakes[i]
@@ -1345,7 +1346,7 @@ end
 
 ------------------------------------------------------------------------------------------
 -- Проверка версии и обновление: version.txt ("1.2.3") и sfrp.lua из репозитория на GitHub.
--- Обновление - только по кнопке в /sfrp. Скачанный файл проверяем (компилируется, в нём
+-- Обновление - только по кнопке в /bwp. Скачанный файл проверяем (компилируется, в нём
 -- версия из version.txt), старый остаётся рядом как sfrp.lua.bak, скрипт перезапускается.
 -- MoonAdditions.dll не обновляется: библиотека загружена в игру.
 ------------------------------------------------------------------------------------------
@@ -1987,7 +1988,7 @@ do
 
 	local function prompt()
 		prompted = true
-		local text = string.format(UI.normal .. "На сервере есть " .. hl("%d") .. " загруженных скинов игроков (у вас скачано %d).\nСкачать недостающие: " .. hl("%.1f МБ") .. ".\n\nБез них вместо таких скинов вы увидите обычные скины GTA.\nВ " .. hl("/sfrp") .. " -> Скины игроков можно выбрать: скачивать все, только те,\nчто надеты рядом, или выключить скины совсем.",
+		local text = string.format(UI.normal .. "На сервере есть " .. hl("%d") .. " загруженных скинов игроков (у вас скачано %d).\nСкачать недостающие: " .. hl("%.1f МБ") .. ".\n\nБез них вместо таких скинов вы увидите обычные скины GTA.\nВ " .. hl("/bwp") .. " -> Скины игроков можно выбрать: скачивать все, только те,\nчто надеты рядом, или выключить скины совсем.",
 			Skins.total, Skins.have, Skins.missingBytes / 1048576)
 		sampShowDialog(DIALOG_ID, UI.highlight .. "Скины игроков", text, "Скачать", "Позже", 0)
 		Skins.dialogOpen = true
@@ -2012,9 +2013,9 @@ do
 				if button == 1 then
 					setConfig("skins_mode", SKINS_ALL)
 					Skins.downloadAll()
-					chat("Скины игроков скачиваются (" .. hl(string.format("%.1f МБ", Skins.missingBytes / 1048576)) .. "). Режим меняется в " .. hl("/sfrp") .. ".")
+					chat("Скины игроков скачиваются (" .. hl(string.format("%.1f МБ", Skins.missingBytes / 1048576)) .. "). Режим меняется в " .. hl("/bwp") .. ".")
 				else
-					chat("Скины игроков не скачаны. Включить: " .. hl("/sfrp") .. " -> Скины игроков.")
+					chat("Скины игроков не скачаны. Включить: " .. hl("/bwp") .. " -> Скины игроков.")
 				end
 				report()
 			end
@@ -3659,8 +3660,8 @@ do
 			if result then
 				dialogOpen = false
 				maps.setMode(button == 1 and maps.ON or maps.OFF)
-				chat(button == 1 and "Маппинг игроков скачивается. Отдельные паки: " .. hl("/sfrp") .. " -> Маппинг игроков."
-					or "Маппинг игроков выключен. Включить: " .. hl("/sfrp") .. " -> Маппинг игроков.")
+				chat(button == 1 and "Маппинг игроков скачивается. Отдельные паки: " .. hl("/bwp") .. " -> Маппинг игроков."
+					or "Маппинг игроков выключен. Включить: " .. hl("/bwp") .. " -> Маппинг игроков.")
 			end
 		elseif cfg.maps_mode == maps.ASK and not prompted and not sampIsDialogActive() and not sampIsChatInputActive() then
 			prompted, dialogOpen = true, true
@@ -3668,7 +3669,7 @@ do
 			for _, e in ipairs(maps.list) do
 				bytes = bytes + e.bytes
 			end
-			sampShowDialog(DIALOG_ID, UI.highlight .. "Маппинг игроков", string.format(UI.normal .. "На сервере есть маппинг игроков: замена моделей и текстур карты.\nПаков: " .. hl("%d") .. ", всего " .. hl("%.1f МБ") .. ". Скачать и показывать?\n\nОтдельные паки включаются и выключаются в " .. hl("/sfrp") .. " -> Маппинг игроков.",
+			sampShowDialog(DIALOG_ID, UI.highlight .. "Маппинг игроков", string.format(UI.normal .. "На сервере есть маппинг игроков: замена моделей и текстур карты.\nПаков: " .. hl("%d") .. ", всего " .. hl("%.1f МБ") .. ". Скачать и показывать?\n\nОтдельные паки включаются и выключаются в " .. hl("/bwp") .. " -> Маппинг игроков.",
 				#maps.list, bytes / 1048576), "Скачать", "Нет", 0)
 		end
 
@@ -3695,7 +3696,7 @@ do
 end
 
 ------------------------------------------------------------------------------------------
--- Меню /sfrp (mimgui; если его нет, скрипт ставит его сам - UI.installMimgui).
+-- Меню /bwp (mimgui; если его нет, скрипт ставит его сам - UI.installMimgui).
 -- Строки ImGui - UTF-8, а скрипт в CP1251: перевод через u8().
 ------------------------------------------------------------------------------------------
 
@@ -5277,7 +5278,7 @@ do
 	local function drawNews()
 		if UI.window("##news", UI.news, 480, "master-", "script", u8("Скрипт обновлён до версии ") .. VERSION) then
 			drawChangelog(UI.newsFrom)
-			UI.wrap(u8("Прошлые обновления: /sfrp -> История обновлений."), true)
+			UI.wrap(u8("Прошлые обновления: /bwp -> История обновлений."), true)
 			if UI.button("Понятно", "primary", -1) then
 				UI.news[0] = false
 			end
@@ -5584,10 +5585,10 @@ do
 		UI.mimguiReady, UI.mimguiAt = nil, -math.huge
 		if ready == "installed" then
 			initMenu()
-			chat(imgui and "Меню готово: " .. hl("/sfrp") .. "."
+			chat(imgui and "Меню готово: " .. hl("/bwp") .. "."
 				or "Меню не запустилось: перезапустите игру. Не помогло - установите " .. hl("Visual C++ 2015-2022 x86") .. " и " .. hl("DirectX 9") .. ".")
 		else
-			chat("Не удалось скачать " .. hl("mimgui") .. " для меню. Повторить: " .. hl("/sfrp") .. ".")
+			chat("Не удалось скачать " .. hl("mimgui") .. " для меню. Повторить: " .. hl("/bwp") .. ".")
 		end
 	end
 
@@ -5637,6 +5638,7 @@ local function resetSession()
 		SS.command = nil
 	end
 	if menuCommand then
+		sampUnregisterChatCommand("bwp")
 		sampUnregisterChatCommand("sfrp")
 		menuCommand = false
 	end
@@ -5658,7 +5660,8 @@ local function handlePacket(bs)
 		end
 		-- Снег и меню - тоже только на сервере с поддержкой (на чужом скрипт ничего не рисует)
 		if serverFeatures ~= 0 and not menuCommand then
-			menuCommand = sampRegisterChatCommand("sfrp", toggleMenu)
+			menuCommand = sampRegisterChatCommand("bwp", toggleMenu)
+			sampRegisterChatCommand("sfrp", toggleMenu) -- прежнее имя
 			if not sampIsChatCommandDefined("hudedit") then
 				SS.command = sampRegisterChatCommand("hudedit", toggleMenu)
 			end
@@ -5923,7 +5926,7 @@ function main()
 			if infoAt and now >= infoAt then
 				infoAt = nil
 				if serverFeatures ~= 0 and cfg.join_info == 1 then
-					chat(string.format("Скрипт %s | Версия: %s | Настройки: %s", hl("master-script"), hl(VERSION), hl("/sfrp")))
+					chat(string.format("Скрипт %s | Версия: %s | Настройки: %s", hl("master-script"), hl(VERSION), hl("/bwp")))
 				end
 			end
 			if newsAt and now >= newsAt and serverFeatures ~= 0 and UI.showNews() then
@@ -5932,7 +5935,7 @@ function main()
 			-- Только на нашем сервере (он ответил на приветствие)
 			if updateVersion and not updateNotified and serverFeatures ~= 0 then
 				updateNotified = true
-				chat(string.format("Вышла новая версия: %s (у вас %s) | Обновить: %s", hl(updateVersion), hl(VERSION), hl("/sfrp")))
+				chat(string.format("Вышла новая версия: %s (у вас %s) | Обновить: %s", hl(updateVersion), hl(VERSION), hl("/bwp")))
 			end
 
 			updateTyping()
