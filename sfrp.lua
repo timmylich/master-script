@@ -17,7 +17,7 @@
 script_name("master-script")
 script_author("San Fierro RolePlay")
 -- Через 30 с после запуска скрипт сверяет её с version.txt на GitHub; менять вместе с ним
-local VERSION = "1.7.0"
+local VERSION = "1.8.0"
 local VERSION_URL = "https://raw.githubusercontent.com/timmylich/master-script/main/version.txt"
 local DOWNLOAD_SITE = "dl.sf-rp.com"
 local VERSION_CHECK_DELAY = 30.0
@@ -148,6 +148,13 @@ end
 -- История версий для /bwp и окна после обновления: { версия, дата, изменения... }, новые сверху.
 -- Символы - только те, что знает u8() в меню: без кавычек-ёлочек и многоточия одним знаком
 UI.changelog = {
+	{ "1.8.0", "02.01.2027",
+		"FastSS: галочка «РП чаты» — речь, /me, /do, рация и телефон. Раньше их прятал фильтр «Сервер и клиент».",
+		"FastSS: длинные строки в узкой рамке переносятся или уменьшают шрифт, на выбор.",
+		"FastSS: если снимок не удаётся, скрипт пробует другие способы и объясняет причину.",
+		"FastSS: меню скрытых строк Chat++ больше не появляется поверх рамки.",
+		"При зажатой F10 и в FastSS скрыты значок «печатает» и надпись AFK.",
+		"В настройках можно нажать на число и ввести своё." },
 	{ "1.7.0", "29.12.2026",
 		"Меню открывается командой /bwp. Прежние /sfrp и /hudedit тоже работают.",
 		"История обновлений в /bwp и окно с изменениями после обновления.",
@@ -311,8 +318,44 @@ local function updateTyping()
 	end
 end
 
-local function drawTyping()
-	if cfg.show_typing == 0 or next(typing) == nil then
+-- Метка "[AFK] N секунд" приходит с сервера 3D-текстом игрока. Пока hidden, её дальность показа 0.
+-- Пул samp.dll 0.3.7 (+1180, +1340): 2048 записей по 29 байт, затем признаки занятости int[2048].
+-- В записи: +0 текст, +14h дальность, +19h игрок. Сервер обновил метку - дальность снова его
+function UI.hideAfk(hidden)
+	local saved = UI.afk
+	if not hidden and not saved then return end
+	local ptr = sampGetTextlabelPoolPtr and sampGetTextlabelPoolPtr() or 0
+	if ptr == 0 or not isMemoryOk(ptr, 0x10800) then
+		UI.afk = nil
+		return
+	end
+	local pool = ffi.cast("uint8_t*", ptr)
+	local used = ffi.cast("int32_t*", pool + 0xE800)
+	local function range(id)
+		local label = pool + id * 0x1D
+		local text = ffi.cast("uint32_t*", label)[0]
+		if used[id] ~= 0 and text ~= 0 and ffi.cast("uint16_t*", label + 0x19)[0] ~= 0xFFFF
+			and ffi.cast("uint32_t*", ffi.cast("uintptr_t", text))[0] == 0x4B46415B then -- "[AFK"
+			return ffi.cast("float*", label + 0x14)
+		end
+	end
+	if hidden then
+		UI.afk = saved or {}
+		for id = 0, 2047 do
+			local r = used[id] ~= 0 and range(id)
+			if r and r[0] ~= 0 then UI.afk[id], r[0] = r[0], 0 end
+		end
+	else
+		for id, distance in pairs(saved) do
+			local r = range(id)
+			if r and r[0] == 0 then r[0] = distance end
+		end
+		UI.afk = nil
+	end
+end
+
+local function drawTyping(hidden)
+	if hidden or cfg.show_typing == 0 or next(typing) == nil then
 		return
 	end
 
@@ -3708,6 +3751,7 @@ local SS = {
 		frame_x = {0, 0, 8192}, frame_y = {0, 0, 8192}, font = {18, 12, 30}, custom_font = {0, 0, 1},
 		left = {7, 0, 300}, top = {7, 0, 300}, x = {0, -300, 8192}, y = {0, -300, 8192},
 		png = {0, 0, 1}, quality = {90, 1, 100}, lines = {10, 1, 30},
+		rp = {1, 0, 1}, fit = {0, 0, 1},
 		players = {1, 0, 1}, server = {1, 0, 1}, ooc = {1, 0, 1}, ads = {1, 0, 1},
 	},
 }
@@ -3760,6 +3804,16 @@ ffi.cdef[[
 	typedef struct { SSGuid guid; unsigned count, type; void* value; } SSParam;
 	typedef struct { unsigned count; SSParam param; } SSParams;
 	int __stdcall MultiByteToWideChar(unsigned int, unsigned long, const char*, int, uint16_t*, int);
+	typedef struct { unsigned adapter, type; void* window; unsigned flags; } SSCreation;
+	typedef struct { unsigned size; int left, top, right, bottom, work[4]; unsigned flags; } SSMonitor;
+	int __stdcall BitBlt(void*,int,int,int,int,void*,int,int,unsigned);
+	void* __stdcall GetDC(void*);
+	int __stdcall ReleaseDC(void*,void*);
+	int __stdcall IsIconic(void*);
+	int __stdcall GetClientRect(void*,int*);
+	int __stdcall ClientToScreen(void*,int*);
+	void* __stdcall MonitorFromWindow(void*,unsigned);
+	int __stdcall GetMonitorInfoA(void*,SSMonitor*);
 	int __stdcall GdiplusStartup(uintptr_t*, const SSStartup*, void*);
 	void __stdcall GdiplusShutdown(uintptr_t);
 	int __stdcall GdipCreateBitmapFromScan0(int,int,int,int,unsigned char*,void**);
@@ -3799,61 +3853,238 @@ function SS.bounds(sw, sh)
 end
 
 SS.dir = getGameDirectory() .. "\\screenshots"
+SS.dirs = {SS.dir}
+for _, id in ipairs({5, 0x1C}) do -- Documents, Local AppData
+	local ok, path = pcall(getFolderPath, id)
+	if ok and path and path ~= "" then SS.dirs[#SS.dirs+1] = path .. "\\Brentwood screenshots" end
+end
 
-function SS.capture()
+-- Real path of a saved file, nil if it is missing or empty. Windows redirects
+-- writes in Program Files to VirtualStore without telling the game.
+function SS.saved(path)
+	local file = io.open(path, "rb")
+	if not file then return end
+	local size = file:seek("end")
+	file:close()
+	if not size or size == 0 then return end
+	local ok, data = pcall(getFolderPath, 0x1C)
+	local virtual = ok and data and data .. "\\VirtualStore" .. path:sub(3)
+	file = virtual and io.open(virtual, "rb")
+	if not file then return path end
+	file:close()
+	return virtual
+end
+
+-- Last resort without GDI+: a plain top-down 32-bit BMP.
+function SS.writeBmp(rect, w, h, path)
+	local header = ffi.new("uint8_t[54]", {0x42, 0x4D})
+	local function put(at, value) ffi.copy(header+at, ffi.new("int32_t[1]", value), 4) end
+	put(2, 54+w*h*4) put(10, 54) put(14, 40) put(18, w) put(22, -h) put(26, 0x200001) put(34, w*h*4)
+	local file = assert(io.open(path, "wb"))
+	local ok = file:write(ffi.string(header, 54))
+	for y = 0, h-1 do
+		if not ok then break end
+		ok = file:write(ffi.string(rect.pixels+y*rect.pitch, w*4))
+	end
+	ok = file:close() and ok
+	assert(ok, "BMP")
+end
+
+-- Save the selected rectangle to the first folder and format that work.
+function SS.write(rect, w, h)
+	local errors = {}
+	local png = cfg.ss_png == 1
+	for _, dir in ipairs(SS.dirs) do
+		pcall(createDirectory, dir)
+		local name = dir .. "\\sa_" .. os.date("%Y%m%d_%H%M%S_") .. tostring(getGameTimer())
+		for _, format in ipairs(png and {"png", "jpg", "bmp"} or {"jpg", "png", "bmp"}) do
+			local path = name .. "." .. format
+			local ok, err = pcall(function()
+				if format == "bmp" then SS.writeBmp(rect, w, h, path)
+				else SS.encode(rect, w, h, format == "png", cfg.ss_quality, path) end
+			end)
+			local real = ok and SS.saved(path)
+			if real then
+				SS.dir, SS.last = real:match("^(.*)\\([^\\]+)$")
+				return errors
+			end
+			errors[#errors+1] = path .. ": " .. tostring(err or "file is missing")
+			os.remove(path)
+		end
+	end
+	return errors, true
+end
+
+function SS.black(rect, w, h)
+	for y = 0, h-1, math.max(1, math.floor(h/60)) do
+		local row = ffi.cast("const uint32_t*", rect.pixels+y*rect.pitch)
+		for x = 0, w-1, math.max(1, math.floor(w/80)) do
+			if bit.band(row[x], 0xffffff) ~= 0 then return false end
+		end
+	end
+	return true
+end
+
+-- Every source hands a locked 32-bit image to use(rect, width, height).
+SS.sources = {}
+
+function SS.withDevice(run)
 	local device = ffi.cast("void***", getD3DDevicePtr())
 	assert(device ~= nil, "D3D9")
 	local surfaces, locked = {}
-	local function method(obj, slot, args)
+	local d3d = {device=device}
+	function d3d.method(obj, slot, args)
 		return ffi.cast("int (__stdcall*)(void*" .. args .. ")", obj[0][slot])
 	end
-	local function surface(slot, args, ...)
+	function d3d.surface(slot, args, ...)
 		local out = ffi.new("void**[1]")
-		local call = method(device, slot, args)
+		local params = {...}
+		params[#params+1] = out
 		local hr
-		if slot == 18 then -- GetBackBuffer
-			hr = call(device, 0, 0, 0, out)
+		if slot == 28 then -- CreateRenderTarget
+			hr = d3d.method(device, slot, args)(device, params[1], params[2], params[3], 0, 0, 0, out, nil)
+		elseif slot == 36 then -- CreateOffscreenPlainSurface, D3DPOOL_SYSTEMMEM
+			hr = d3d.method(device, slot, args)(device, params[1], params[2], params[3], 2, out, nil)
 		else
-			local width, height, format = ...
-			if slot == 28 then -- CreateRenderTarget
-				hr = call(device, width, height, format, 0, 0, 0, out, nil)
-			else -- CreateOffscreenPlainSurface, D3DPOOL_SYSTEMMEM
-				hr = call(device, width, height, format, 2, out, nil)
-			end
+			hr = d3d.method(device, slot, args)(device, unpack(params))
 		end
-		assert(hr == 0 and out[0] ~= nil, "surface " .. slot)
+		assert(hr == 0 and out[0] ~= nil, "surface " .. slot .. " hr " .. tostring(hr))
 		local obj = ffi.cast("void***", out[0])
 		surfaces[#surfaces+1] = obj
 		return obj
 	end
-	local ok, err = pcall(function()
-		local back = surface(18, ",unsigned,unsigned,int,void***")
-		local d = ffi.new("SSDesc")
-		assert(method(back, 12, ",SSDesc*")(back, d) == 0, "GetDesc")
-		assert(d.format == 21 or d.format == 22, "32-bit display required")
-		if d.samples ~= 0 then
-			local resolved = surface(28, ",unsigned,unsigned,int,int,unsigned,int,void***,void*", d.width,d.height,d.format)
-			local stretch = method(device, 34, ",void*,void*,void*,void*,int")
-			assert(stretch(device, back, nil, resolved, nil, 0) == 0, "StretchRect")
-			back = resolved
-		end
-		local sys = surface(36, ",unsigned,unsigned,int,int,void***,void*", d.width,d.height,d.format)
-		assert(method(device, 32, ",void*,void*")(device, back, sys) == 0, "GetRenderTargetData")
+	function d3d.target(w, h, format)
+		return d3d.surface(28, ",unsigned,unsigned,int,int,unsigned,int,void***,void*", w, h, format)
+	end
+	function d3d.memory(w, h, format)
+		return d3d.surface(36, ",unsigned,unsigned,int,int,void***,void*", w, h, format)
+	end
+	function d3d.lock(surface)
 		local rect = ffi.new("SSRect")
-		assert(method(sys, 13, ",SSRect*,void*,unsigned")(sys, rect, nil, 16) == 0, "LockRect")
-		locked = sys
-		createDirectory(SS.dir)
-		local png = cfg.ss_png == 1
-		local name = os.date("sa_%Y%m%d_%H%M%S_") .. tostring(getGameTimer()) .. (png and ".png" or ".jpg")
-		local x, y, w, h = SS.bounds(d.width, d.height)
-		assert(rect.pixels ~= nil and rect.pitch >= d.width*4, "back buffer pitch")
-		rect.pixels = rect.pixels + y*rect.pitch + x*4
-		SS.encode(rect, w, h, png, cfg.ss_quality, SS.dir .. "\\" .. name)
-		SS.last = name
+		assert(d3d.method(surface, 13, ",SSRect*,void*,unsigned")(surface, rect, nil, 16) == 0, "LockRect")
+		locked = surface
+		assert(rect.pixels ~= nil and rect.pitch > 0, "pitch")
+		return rect
+	end
+	local ok, err = pcall(run, d3d)
+	if locked then d3d.method(locked, 14, "")(locked) end
+	for i = #surfaces, 1, -1 do d3d.method(surfaces[i], 2, "")(surfaces[i]) end
+	if not ok then error(err, 0) end
+end
+
+function SS.readTarget(use, slot)
+	SS.withDevice(function(d3d)
+		local device, method = d3d.device, d3d.method
+		local image = slot == 18 and d3d.surface(18, ",unsigned,unsigned,int,void***", 0, 0, 0) -- GetBackBuffer
+			or d3d.surface(38, ",unsigned,void***", 0) -- GetRenderTarget
+		local d = ffi.new("SSDesc")
+		assert(method(image, 12, ",SSDesc*")(image, d) == 0, "GetDesc")
+		local w, h, format = d.width, d.height, d.format
+		local function stretch(target)
+			assert(method(device, 34, ",void*,void*,void*,void*,int")(device, image, nil, target, nil, 0) == 0, "StretchRect")
+			image = target
+		end
+		if d.samples ~= 0 then stretch(d3d.target(w, h, format)) end
+		-- 16-bit, 10-bit and BGR modes: the driver converts them to X8R8G8B8.
+		if format ~= 21 and format ~= 22 then
+			format = 22
+			stretch(d3d.target(w, h, format))
+		end
+		local sys = d3d.memory(w, h, format)
+		assert(method(device, 32, ",void*,void*")(device, image, sys) == 0, "GetRenderTargetData")
+		use(d3d.lock(sys), w, h)
 	end)
-	if locked then method(locked, 14, "")(locked) end
-	for i = #surfaces, 1, -1 do method(surfaces[i], 2, "")(surfaces[i]) end
-	if not ok then error(err) end
+end
+
+SS.sources[1] = {"back buffer", function(use) SS.readTarget(use, 18) end}
+SS.sources[2] = {"render target", function(use) SS.readTarget(use, 38) end}
+
+-- Client area of the game window in desktop coordinates.
+function SS.client(d3d)
+	local user = ffi.load("user32")
+	local p = ffi.new("SSCreation")
+	assert(d3d.method(d3d.device, 9, ",SSCreation*")(d3d.device, p) == 0 and p.window ~= nil, "window")
+	assert(user.IsIconic(p.window) == 0, "minimized")
+	local r, origin = ffi.new("int[4]"), ffi.new("int[2]")
+	assert(user.GetClientRect(p.window, r) ~= 0 and r[2] > 0 and r[3] > 0, "GetClientRect")
+	assert(user.ClientToScreen(p.window, origin) ~= 0, "ClientToScreen")
+	return p.window, origin[0], origin[1], r[2], r[3]
+end
+
+-- Both screen copies show the previous frame, it already has our chat (SS.pending = 2).
+SS.sources[3] = {"front buffer", function(use)
+	SS.withDevice(function(d3d)
+		local user = ffi.load("user32")
+		local window, x, y, w, h = SS.client(d3d)
+		local info = ffi.new("SSMonitor")
+		info.size = ffi.sizeof(info)
+		assert(user.GetMonitorInfoA(user.MonitorFromWindow(window, 2), info) ~= 0, "monitor")
+		local sw, sh = info.right-info.left, info.bottom-info.top
+		x, y = x-info.left, y-info.top
+		assert(x >= 0 and y >= 0 and x+w <= sw and y+h <= sh, "window is partly off the screen")
+		local sys = d3d.memory(sw, sh, 21)
+		assert(d3d.method(d3d.device, 33, ",unsigned,void*")(d3d.device, 0, sys) == 0, "GetFrontBufferData")
+		local rect = d3d.lock(sys)
+		rect.pixels = rect.pixels + y*rect.pitch + x*4
+		use(rect, w, h)
+	end)
+end}
+
+SS.sources[4] = {"desktop", function(use)
+	SS.withDevice(function(d3d)
+		local user, gdi = ffi.load("user32"), ffi.load("gdi32")
+		local _, x, y, w, h = SS.client(d3d)
+		local screen = user.GetDC(nil)
+		assert(screen ~= nil, "GetDC")
+		local pixels, info = ffi.new("uint32_t*[1]"), ffi.new("int[10]", 40, w, -h, 0x200001)
+		local dc = gdi.CreateCompatibleDC(screen)
+		local bitmap = dc ~= nil and gdi.CreateDIBSection(dc, info, 0, pixels, nil, 0) or nil
+		local ok, err = pcall(function()
+			assert(bitmap ~= nil and pixels[0] ~= nil, "DIB")
+			local old = gdi.SelectObject(dc, bitmap)
+			local copied = gdi.BitBlt(dc, 0, 0, w, h, screen, x, y, 0xCC0020)
+			gdi.GdiFlush()
+			gdi.SelectObject(dc, old)
+			assert(copied ~= 0, "BitBlt")
+			local rect = ffi.new("SSRect")
+			rect.pitch, rect.pixels = w*4, ffi.cast("unsigned char*", pixels[0])
+			use(rect, w, h)
+		end)
+		if bitmap ~= nil then gdi.DeleteObject(bitmap) end
+		if dc ~= nil then gdi.DeleteDC(dc) end
+		user.ReleaseDC(nil, screen)
+		if not ok then error(err, 0) end
+	end)
+end}
+
+-- nil, or the reason for the player. All details go to moonloader.log.
+function SS.capture()
+	local device = ffi.cast("void***", getD3DDevicePtr())
+	if device == nil or ffi.cast("int (__stdcall*)(void*)", device[0][3])(device) ~= 0 then
+		return "Снимок не сделан: игра была свёрнута или меняла разрешение.\nРазверните игру и попробуйте ещё раз."
+	end
+	local first = SS.dirs[1]
+	-- The second round accepts a black picture: the scene itself may be black.
+	for round = 1, 2 do
+		for _, source in ipairs(SS.sources) do
+			local saved, failed, errors
+			local ok, err = pcall(source[2], function(rect, sw, sh)
+				if round == 1 and SS.black(rect, sw, sh) then error("black picture", 0) end
+				local x, y, w, h = SS.bounds(sw, sh)
+				rect.pixels = rect.pixels + y*rect.pitch + x*4
+				errors, failed = SS.write(rect, w, h)
+				saved = not failed
+			end)
+			for _, e in ipairs(errors or {}) do log("FastSS: %s", e) end
+			if not ok then log("FastSS: %s: %s", source[1], tostring(err)) end
+			if saved then return end
+			if failed then
+				return "Снимок не сохранён: Windows не даёт записать файл.\nПроверьте место на диске и доступ к папке " .. first
+					.. "\nАнтивирус или «Контролируемый доступ к папкам» могут блокировать игру."
+			end
+		end
+	end
+	return "Снимок не сделан: видеодрайвер не отдал картинку.\nВключите оконный режим, отключите ReShade и оверлеи, затем попробуйте ещё раз."
 end
 
 function SS.camera(on, owned)
@@ -3888,6 +4119,24 @@ function SS.fly(blocked, now)
 	local h = math.cos(c.pitch)*10
 	setFixedCameraPosition(c.x, c.y, c.z, 0, 0, 0)
 	pointCameraAtPoint(c.x+h*math.cos(c.yaw), c.y+h*math.sin(c.yaw), c.z+10*math.sin(c.pitch), 2)
+end
+
+-- Chat++ keeps the history in CChat and only draws through its line renderer,
+-- so the SA-MP history and display mode work with it. But the clickable line
+-- rectangles (+D24B4) and the hovered line (+D24C8) survive hiding the chat:
+-- a highlight and a menu of invisible lines would appear over our frame.
+-- Emptying them is what the plugin does itself before every redraw (+5AD8).
+function SS.hideChatpp()
+	local base = getModuleHandle and getModuleHandle("Chat++.asi")
+	if not base or base == 0 or not isMemoryOk(base, 0x200) then return end
+	local read = memory.getuint32
+	local pe = read(base+0x3C)
+	-- Only the inspected x86 build: SizeOfImage, time stamp and the singleton getter.
+	if pe > 0x180 or read(base+pe) ~= 0x4550 or read(base+pe+8) ~= 0x669284AE or read(base+pe+0x50) ~= 0xD8000
+		or not isMemoryOk(base+0x3DFE, 5) or read(base+0x3DFF) ~= base+0xD2210
+		or not isMemoryOk(base+0xD24B4, 0x18) then return end
+	memory.setuint32(base+0xD24C0, read(base+0xD24BC))
+	memory.setuint32(base+0xD24C8, 0xFFFFFFFF)
 end
 
 -- _chat.asi replaces CChat::AddEntry, but its ImGui renderer still respects
@@ -4058,9 +4307,101 @@ function SS.makeFont(style, imgui)
 	return style
 end
 
+-- bw-gm sends RP through SendClientMessage. Match the envelope before looking
+-- at the body. Only the unmarked /me and generated actions need colour hints.
+function SS.kind(text, prefix, color, utf8)
+	local line = text:gsub("{%x%x%x%x%x%x}", ""):match("^%s*(.-)%s*$")
+	if utf8 ~= false then
+		-- Only Cyrillic is needed for the patterns below. Leave other UTF-8 intact.
+		line = line:gsub("\208([\144-\191])", function(c) return string.char(c:byte()+48) end)
+			:gsub("\209([\128-\143])", function(c) return string.char(c:byte()+112) end)
+	end
+	if prefix and prefix ~= "" then
+		if line:match("^%(%(") or line:match("^%[OOC%]") then return "ooc" end
+		return "player"
+	end
+	local rgb = bit.band(color or 0, 0xffffff)
+	if line:match("^%(%(") or line:match("^%* %(%(") or line:match("^%[OOC%]")
+		or line:match("^%[A%-%d+%] [^:]+%[%d+%]:") or line:match("^%[GM%-%d+%] [^:]+%[%d+%]:")
+		or line:match("^%[REPORT%] .+ подал репорт%(")
+		or line:match("^Ответ от администратора .+%[%d+%]:") or line:match("^Администратор .+%[%d+%]:")
+		or rgb == 0x96c23a and line:match("^%[A%] %S+:")
+		or line:match("^%[Лобби%] [^:]+:") or line:match("^%[Красные%] [^:]+:") or line:match("^%[Синие%] [^:]+:") then
+		return "ooc"
+	end
+	if line:match("^Объявление[%s:]") or line:match("^%[Объявление%]") or line:match("^%[Реклама%]") then
+		return "ads"
+	end
+	local body = line:gsub("^%[Транспорт%] ", ""):gsub("^%[A%] ", "")
+	if body:match("^%[CH%-%d+%] ") or body:match("^%[CH%-%d+; S%-%d+%] ") or body:match("^%[D%] %[[^%]]+%] ")
+		or body:match("^%[В эфир%] ") or rgb == 0x52ab37 and line:match("^%[[^%]]+%] ")
+		or body:match("^%[Телефон%] Сообщение [^:]+:") or line:match("^%[A%] Сообщение от [^:]+:")
+		or body:match("^Вызов с номера %d+:") or body:match("^Вызов от лица свидетеля%(.+%):")
+		or body:match("^%[ CCTV %]:") then return "rp" end
+
+	body = body:gsub("^%[Телефон[^%]]*%] ", ""):gsub("^%[Таксофон[^%]]*%] ", "")
+		:gsub("^%[Рация[^%]]*%] ", ""):gsub("^%[Рупор%] ", ""):gsub("^%[Микрофон%] ", "")
+	local head = body:match("^([^:]+):")
+	if head and #head <= 72 and not head:find("^[%[|]") and
+		(head:match(" говорит$") or head:match(" говорит .+") or head:match(" кричит$")
+		or head:match(" кричит в .+") or head:match(" шепчет$") or head:match(" шепчет .+")
+		or head == "Кто-то на фоне" or head == "Крик" or head:match("^Крик в ")) then return "rp" end
+
+	-- tChatName replaces underscores with spaces. /fnick may be a single
+	-- arbitrary word, so custom-colour actions cannot always be distinguished.
+	local name = "[A-Z][a-zA-Z'-]+[ _][A-Z][a-zA-Z'-]+"
+	if rgb == 0xc2a2da or line:match("^" .. name .. " .+") or line:match("^%* " .. name .. " .+")
+		or line:match(" %(" .. name .. "%)$") or line:match("^%*%* .+ %(%d+%)$")
+		or line:match('^".-" %- сказал .+, ') or line:match('^".-" %- сказала .+, ')
+		or line:match("^Кто%-то ") or line:match(" %(Кто%-то за дверью%)$") or line:match("^Голос из багажника:") then return "rp" end
+	return "server"
+end
+
+-- Overlay asks for up to 100 kinds per frame, the history rarely changes.
+function SS.visible(group, utf8)
+	if not group.kind then
+		local key = (group.color or 0) .. "\1" .. group.prefix .. "\1" .. group.text
+		if not SS.kinds or SS.kindCount > 400 then SS.kinds, SS.kindCount = {}, 0 end
+		if not SS.kinds[key] then
+			SS.kinds[key], SS.kindCount = SS.kind(group.text, group.prefix, group.color, utf8), SS.kindCount+1
+		end
+		group.kind = SS.kinds[key]
+	end
+	return cfg["ss_" .. (group.kind == "player" and "players" or group.kind)] == 1
+end
+
+-- Zmsg_MakeString adds " …" and "[{RRGGBB}]… ". Classify the whole message,
+-- including a /do author on the last line, even when PgUp cuts through it.
+function SS.messages(history, oldest, utf8)
+	local entries, group = {}, nil
+	local mark = utf8 and "\226\128\166" or "\133"
+	for i = oldest, 99 do
+		local text, prefix, color, nick = history(i)
+		if text and text ~= "" then
+			prefix = prefix or ""
+			local tail = text:match("^%s*{%x%x%x%x%x%x}" .. mark .. " (.*)$") or text:match("^" .. mark .. " (.*)$")
+			if tail and group and group.more and group.color == color and prefix == "" then
+				group.text = group.text:sub(1,-#mark-2) .. " " .. tail
+			else
+				group = {text=text, prefix=prefix, color=color}
+			end
+			group.more = text:sub(-#mark-1) == " " .. mark
+			entries[i] = {text=text, prefix=prefix, color=color, nick=nick, group=group}
+		else
+			group = nil
+		end
+	end
+	return entries
+end
+
+function SS.fitScale(scale, size, width, longest)
+	if longest*scale <= width then return scale end
+	return math.min(scale, math.max(12/size, width/longest))
+end
+
 -- Decode only after filtering. ASI strings are already UTF-8, while the
 -- native SA-MP buffer contains CP1251 (including 0x95 for the bullet).
-function SS.wrap(font, codepage, width, text, prefix, color, nick)
+function SS.glyphs(font, codepage, text, prefix, color, nick)
 	local codes, colors, advances = {}, {}, {}
 	local wide = ffi.new("uint16_t[?]", #text+#prefix+1)
 	local function part(str,rgb)
@@ -4093,7 +4434,15 @@ function SS.wrap(font, codepage, width, text, prefix, color, nick)
 		if codepage == 1251 then advances[#codes] = 5 end
 	end
 	part(text,color)
+	local current, longest = 0, 0
+	for i, width in ipairs(advances) do
+		current = codes[i] == 10 and 0 or current + width
+		longest = math.max(longest,current)
+	end
+	return codes, colors, advances, longest
+end
 
+function SS.wrap(codes, colors, advances, width)
 	local lines, start = {}, 1
 	while start <= #codes do
 		local i, used, space = start, 0
@@ -4148,6 +4497,7 @@ function SS.syncChat()
 	if SS.frame or SS.pending then
 		if SS.mode == nil then SS.mode = sampGetChatDisplayMode() end
 		sampSetChatDisplayMode(0)
+		SS.hideChatpp()
 	elseif SS.mode ~= nil then
 		sampSetChatDisplayMode(SS.mode)
 		SS.mode = nil
@@ -4160,7 +4510,7 @@ function SS.stopDrag()
 end
 
 function SS.notify(text, success)
-	SS.notice, SS.untilTime, SS.success = text, localClock() + (success and 8 or 4), success
+	SS.notice, SS.untilTime, SS.success = text, localClock() + (success and 8 or text:find("\n",1,true) and 12 or 4), success
 end
 
 function SS.toggleFrame()
@@ -4205,11 +4555,14 @@ function SS.present()
 	SS.ready = false
 	SS.pending = SS.pending - 1
 	if SS.pending > 0 then return end
-	local ok, err = pcall(SS.capture)
+	local ok, problem = pcall(SS.capture)
 	SS.pending = nil
 	SS.syncChat()
-	if not ok then log("FastSS: %s", tostring(err)) end
-	SS.notify(ok and "Сохранено: " .. SS.dir .. "\\" .. SS.last or "FastSS Не удалось сделать снимок.", ok)
+	if not ok then
+		log("FastSS: %s", tostring(problem))
+		problem = "Снимок не сделан из-за ошибки скрипта.\nПодробности в файле moonloader\\moonloader.log"
+	end
+	SS.notify(problem or "Сохранено: " .. SS.dir .. "\\" .. SS.last, not problem)
 end
 
 function SS.move(x, y)
@@ -4269,7 +4622,7 @@ function SS.tick(now)
 	if SS.pending and now - SS.at > 5 then
 		SS.pending = nil
 		SS.syncChat()
-		SS.notify("Время ожидания снимка истекло.")
+		SS.notify("Снимок не сделан: игра не рисовала кадры, например была свёрнута.\nРазверните игру и попробуйте ещё раз.")
 	end
 	local busy = sampIsChatInputActive() or sampIsDialogActive() or sampIsScoreboardOpen() or isSampfuncsConsoleActive()
 	local menus = SS.menus()
@@ -4979,9 +5332,41 @@ do
 		end
 		if imgui.IsItemActive() then UI.activeSlider = key end
 		if not editing then imgui.PopStyleColor() end
-		local value = u8(string.format(format or "%d",cfg[key]))
-		imgui.SameLine(imgui.GetWindowContentRegionMax().x-imgui.CalcTextSize(value).x)
-		imgui.TextColored(UI.colors.soft,"%s",value)
+		local right = imgui.GetWindowContentRegionMax().x
+		if UI.editNumber == key then
+			-- Клик по числу открывает поле: Enter или клик мимо - применить, Esc - отменить.
+			local typed = spec[4] and UI.typedFloat or UI.typedInt
+			imgui.SameLine(right-56)
+			imgui.SetNextItemWidth(56)
+			imgui.PushStyleVarVec2(imgui.StyleVar.FramePadding,imgui.ImVec2(6,4))
+			if not UI.editStarted then imgui.SetKeyboardFocusHere() end
+			if spec[4] then imgui.InputFloat("##type_" .. key,typed,0,0,"%.1f",imgui.InputTextFlags.AutoSelectAll)
+			else imgui.InputInt("##type_" .. key,typed,0,0,imgui.InputTextFlags.AutoSelectAll) end
+			imgui.PopStyleVar()
+			if imgui.IsItemActive() then
+				UI.editStarted = true
+			elseif UI.editStarted then
+				if typed[0] == typed[0] and typed[0] ~= UI.editFrom then
+					setConfig(key,math.min(typed[0],max or spec[3]))
+				end
+				UI.editNumber = nil
+			end
+		else
+			local value = u8(string.format(format or "%d",cfg[key]))
+			imgui.SameLine(right-imgui.CalcTextSize(value).x)
+			imgui.TextColored(UI.numberHover == key and UI.colors.accent or UI.colors.soft,"%s",value)
+			if imgui.IsItemHovered() then
+				UI.numberHover = key
+				imgui.SetTooltip("%s",u8("Нажмите, чтобы ввести число"))
+			elseif UI.numberHover == key then
+				UI.numberHover = nil
+			end
+			if imgui.IsItemClicked() then
+				local typed = spec[4] and UI.typedFloat or UI.typedInt
+				typed[0] = cfg[key]
+				UI.editNumber, UI.editStarted, UI.editFrom = key, false, typed[0]
+			end
+		end
 		imgui.PopStyleVar()
 	end
 
@@ -5049,10 +5434,11 @@ do
 		local function drawNotice()
 			if not SS.notice or SS.pending then return end
 			local label = u8(SS.notice)
-			local px, py = math.max(8,sw-imgui.CalcTextSize(label).x-48), sh-56
-			dl:AddRectFilled(v(px,py),v(sw-16,py+40),ink.panel,9)
+			local size = imgui.CalcTextSize(label)
+			local px, py = math.max(8,sw-size.x-48), sh-40-size.y
+			dl:AddRectFilled(v(px,py),v(sw-16,sh-16),ink.panel,9)
 			dl:AddRectFilled(v(px+8,py),v(sw-24,py+2),SS.success and ink.success or ink.failure)
-			dl:AddText(v(px+16,py+11),ink.text,label)
+			dl:AddText(v(px+16,py+12),ink.text,label)
 		end
 		if not SS.frame and not SS.pending then return drawNotice() end
 		if SS.edit then SS.dragFrame(sw,sh) end
@@ -5071,26 +5457,29 @@ do
 			end
 		end
 		local scale = cfg.ss_custom_font == 1 and cfg.ss_font/font.size or 1
-		local step = font.step*scale
-		SS.lineHeight = math.ceil(step)
-		local y = math.max(0, math.min(h-SS.lineHeight, cfg.ss_top+cfg.ss_y))
-		local rows = math.min(cfg.ss_lines, math.floor((h-y+0.0001)/step))
-		local lines = {}
-		local history = asi or sampGetChatString
-		local adLabel, adTag = "Объявление", "[Реклама]"
-		if asi then adLabel, adTag = u8(adLabel), u8(adTag) end
+		local function layout()
+			local step = font.step*scale
+			SS.lineHeight = math.ceil(step)
+			local y = math.max(0, math.min(h-SS.lineHeight, cfg.ss_top+cfg.ss_y))
+			return y, math.min(cfg.ss_lines, math.floor((h-y+0.0001)/step))
+		end
+		local y, rows = layout()
+		local lines, width = {}, w-x-3
+		local entries = SS.messages(asi or sampGetChatString, oldest or 0, asi ~= nil)
 		for i = 99-SS.scroll, oldest or 0, -1 do
-			local text, prefix, color, nick = history(i)
-			-- Не включаем уведомления самого FastSS, в том числе из истории до обновления.
-			if text and text ~= "" and not text:find("[SFRP]{EBEBEB} FastSS ",1,true)
-				and not (SS.messagePrefix and text:find(SS.messagePrefix,1,true)) then
-				local player = prefix and prefix ~= ""
-				local ooc = text:find("((",1,true) or text:find("[OOC]",1,true)
-				local ad = text:find(adLabel,1,true) or text:find(adTag,1,true)
-				if (player and cfg.ss_players == 1 or not player and cfg.ss_server == 1)
-					and (not ooc or cfg.ss_ooc == 1) and (not ad or cfg.ss_ads == 1) then
-					local wrapped = SS.wrap(font, asi and 65001 or 1251, (w-x-3)/scale, text,
-						player and prefix .. " " or "", color, nick)
+			local e = entries[i]
+			if e then
+				local group = e.group
+				if SS.visible(group, asi ~= nil) and not (group.text:find("[SFRP]{EBEBEB} FastSS ",1,true) == 1)
+					and not (SS.messagePrefix and group.text:find(SS.messagePrefix,1,true) == 1) then
+					local codes, colors, advances, longest = SS.glyphs(font, asi and 65001 or 1251, e.text,
+						e.prefix ~= "" and e.prefix .. " " or "", e.color, e.nick)
+					-- Previous lines fit without wrapping until we hit the minimum.
+					if cfg.ss_fit == 1 then
+						scale = SS.fitScale(scale,font.size,width,longest)
+						y, rows = layout()
+					end
+					local wrapped = SS.wrap(codes,colors,advances,width/scale+0.0001)
 					for j = #wrapped, 1, -1 do
 						lines[#lines+1] = wrapped[j]
 						if #lines >= rows then break end
@@ -5221,7 +5610,13 @@ do
 					slider("Строк", "ss_lines")
 					if UI.button("Сбросить сдвиг (Home)") then SS.move(0,0) end
 					UI.wrap(u8("Стрелки двигают чат. PgUp и PgDn листают историю."), true)
-					configCheckbox("Игроки", "ss_players")
+					imgui.TextUnformatted(u8("Длинные строки"))
+					imgui.SameLine(180)
+					if UI.button("Переносить", cfg.ss_fit == 0 and "accent" or nil) then setConfig("ss_fit",0) end
+					imgui.SameLine()
+					if UI.button("Уменьшать шрифт", cfg.ss_fit == 1 and "accent" or nil) then setConfig("ss_fit",1) end
+					configCheckbox("РП чаты: речь, /me, /do, рация, телефон", "ss_rp")
+					configCheckbox("Обычный чат игроков (Ник: текст)", "ss_players")
 					configCheckbox("Сервер и клиент", "ss_server")
 					configCheckbox("Показывать (( ... )) и [OOC]", "ss_ooc")
 					configCheckbox("Показывать объявления и рекламу", "ss_ads")
@@ -5502,6 +5897,7 @@ do
 		boolBuf = imgui.new.bool(false)
 		intBuf = imgui.new.int(0)
 		floatBuf = imgui.new.float(0)
+		UI.typedInt, UI.typedFloat = imgui.new.int(0), imgui.new.float(0)
 		colorBuf = imgui.new.float[3]()
 
 		imgui.OnInitialize(applyMenuStyle)
@@ -5810,6 +6206,7 @@ function onScriptTerminate(script, quitGame)
 		saveConfig()
 	end
 	if script == thisScript() and not quitGame then
+		pcall(UI.hideAfk, false)
 		SS.reset()
 		Skins.vehicles.reset()
 		detachAll()
@@ -5939,7 +6336,10 @@ function main()
 			end
 
 			updateTyping()
-			drawTyping()
+			-- F10 в SA-MP прячет интерфейс, на снимках FastSS эти значки тоже не нужны
+			local hideTags = isKeyDown(0x79) or SS.frame or SS.pending ~= nil
+			UI.hideAfk(hideTags)
+			drawTyping(hideTags)
 			updateTint()
 			Skins.process(now)
 			Skins.maps.process(now)
